@@ -3,6 +3,7 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
+import { createCloudRouter } from './src/server/supabaseRoutes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -50,6 +51,8 @@ function buildSystemInstruction(task: AiTaskKind): string {
 export function createEduflowApp() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
+
+  app.use('/api/cloud', createCloudRouter());
 
   app.get('/api/health', (_req, res) => {
     res.json({

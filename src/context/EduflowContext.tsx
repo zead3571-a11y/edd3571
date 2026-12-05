@@ -10,6 +10,7 @@ import {
   AttendanceRecord,
   AttendanceSession,
   AuthSession,
+  Branch,
   CashRegisterShift,
   Center,
   CenterAccountStatus,
@@ -146,6 +147,15 @@ import {
   validatePlatformSettingsPatch,
   validateSaasPlanDraft,
 } from '../features/superAdmin/platformService';
+import { generateUniqueQrToken } from '../features/qr/qrService';
+import {
+  MigrationIntegrityReport,
+  verifyMigrationIntegrity,
+} from '../features/cloud/migrationVerifier';
+import {
+  getSupabaseAccessToken,
+  isSupabaseBrowserConfigured,
+} from '../lib/supabaseClient';
 
 export interface ToastMessage {
   id: string;
@@ -242,6 +252,7 @@ interface EduflowContextValue {
 
   // Data collections (read via repositories)
   centers: Center[];
+  branches: Branch[];
   guardians: Guardian[];
   studentGuardians: StudentGuardianLink[];
   students: Student[];
@@ -392,6 +403,14 @@ interface EduflowContextValue {
   ) => ReturnType<typeof defaultStorageAdapter.validateBackup>;
   importBackupJson: (payload: unknown) => EduflowBackupPayload;
   resetDemoData: () => void;
+  verifyLocalMigrationData: () => MigrationIntegrityReport;
+  runCloudLocalMigration: () => Promise<{
+    ok: boolean;
+    verified?: boolean;
+    error?: string;
+    expectedCounts?: Record<string, number>;
+    remoteCounts?: Record<string, number>;
+  }>;
 
   // Selected entities & global drawers/modals
   selectedStudentId: string;
@@ -428,6 +447,7 @@ interface EduflowContextValue {
   bulkMoveStudentsToGroup: (studentIds: string[], groupId: string) => void;
   bulkDeactivateStudents: (studentIds: string[]) => void;
   addStudentNote: (studentId: string, text: string) => void;
+  regenerateStudentQrCode: (studentId: string) => Student | null;
 
   // Global Record Payment Drawer & Receipt Modal
   paymentDrawerOpen: boolean;
@@ -927,6 +947,7 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // Read live collections strictly from repositories (scoped by currentActor inside repositories)
   const centers = useMemo(() => repositories.centers.list(), [syncTick, currentActor]);
+  const branches = useMemo(() => repositories.branches.list(), [syncTick, currentActor]);
   const guardians = useMemo(() => repositories.guardians.list(), [syncTick, currentActor]);
   const studentGuardians = useMemo(
     () => repositories.studentGuardians.list(),
@@ -1695,6 +1716,90 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
     showToast('تمت إعادة تعيين البيانات التجريبية بنجاح', 'info');
   }, [appendActivityLog, showToast]);
 
+  const verifyLocalMigrationData = useCallback(() => {
+    const payload = defaultStorageAdapter.exportBackup();
+    const targetCenterId = currentActor?.centerId || payload.centerId || DEFAULT_CENTER_ID;
+    return verifyMigrationIntegrity(payload, targetCenterId);
+  }, [currentActor]);
+
+  const runCloudLocalMigration = useCallback(async () => {
+    try {
+      assertCan(currentActor, 'manage_backup', 'backup');
+    } catch (err) {
+      const msg = err instanceof PermissionError ? err.message : 'ليس لديك صلاحية تنفيذ الترحيل السحابي.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+
+    const payload = defaultStorageAdapter.exportBackup();
+    const targetCenterId = currentActor?.centerId || payload.centerId || DEFAULT_CENTER_ID;
+    const integrity = verifyMigrationIntegrity(payload, targetCenterId);
+    if (!integrity.valid) {
+      const errMsg = integrity.issues[0]?.message || 'توجد أخطاء في سلامة البيانات المحلية تمنع الترحيل.';
+      showToast(errMsg, 'error');
+      return { ok: false, error: errMsg };
+    }
+
+    if (!isSupabaseBrowserConfigured()) {
+      const msg =
+        'يرجى ضبط متغيرات Supabase (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) وتطبيق ملفات SQL في supabase/migrations أولاً.';
+      showToast(msg, 'info');
+      return { ok: false, error: msg };
+    }
+
+    const token = await getSupabaseAccessToken();
+    if (!token) {
+      const msg = 'يرجى تسجيل الدخول بحساب Supabase Auth أولاً حتى يتم الترحيل تحت صلاحيات RLS لحسابك.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+
+    try {
+      const res = await fetch('/api/cloud/migrate-local', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          ...payload,
+          centerId: targetCenterId,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        verified?: boolean;
+        error?: string;
+        expectedCounts?: Record<string, number>;
+        remoteCounts?: Record<string, number>;
+      };
+      if (!res.ok || !json.ok) {
+        const errMsg = json.error || 'تعذر إتمام الترحيل السحابي إلى Supabase.';
+        showToast(errMsg, 'error');
+        return { ok: false, error: errMsg };
+      }
+
+      appendActivityLog({
+        action: 'data.cloud_migrate',
+        resource: 'centers',
+        resourceId: targetCenterId,
+        summary: `ترحيل بيانات السنتر إلى Supabase والتحقق من تطابق الأعداد (${json.verified ? 'مطابق بالكامل' : 'تحقق مطلوب'})`,
+        after: json.remoteCounts,
+      });
+      showToast('تم ترحيل البيانات إلى Supabase والتحقق من تطابق السجلات بنجاح');
+      return {
+        ok: true,
+        verified: json.verified,
+        expectedCounts: json.expectedCounts,
+        remoteCounts: json.remoteCounts,
+      };
+    } catch {
+      const msg = 'تعذر الاتصال بخادم التطبيق لإتمام الترحيل السحابي.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+  }, [currentActor, appendActivityLog, showToast]);
+
   // Student CRUD via repositories
   const openAddStudent = useCallback(() => {
     setEditingStudent(null);
@@ -1742,6 +1847,8 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
           paymentStatus: 'pending',
           lastAttendance: 'لم يحضر بعد',
           attendanceRate: 100,
+          qrToken: generateUniqueQrToken(),
+          qrGeneratedAt: new Date().toISOString(),
           notes: [],
           createdAt: new Date().toISOString(),
         });
@@ -1829,6 +1936,42 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast('تمت إضافة الملاحظة إلى سجل الطالب');
       }),
     [authSession?.name, currentRole, runPermitted, showToast]
+  );
+
+  const regenerateStudentQrCode = useCallback<EduflowContextValue['regenerateStudentQrCode']>(
+    (studentId) =>
+      runPermitted(() => {
+        assertCan(currentActor, 'update', 'students');
+        const st = repositories.students.get(studentId);
+        if (!st) return null;
+
+        const usedTokens = new Set(
+          repositories.students
+            .list()
+            .map((s) => s.qrToken)
+            .filter(Boolean)
+        );
+        let token = generateUniqueQrToken();
+        while (usedTokens.has(token)) {
+          token = generateUniqueQrToken();
+        }
+        const nowIso = new Date().toISOString();
+        const updated = repositories.students.update(studentId, {
+          qrToken: token,
+          qrGeneratedAt: nowIso,
+        });
+        appendActivityLog({
+          action: 'student.qr_generate',
+          resource: 'students',
+          resourceId: studentId,
+          summary: `توليد رمز QR فريد للحضور للطالب «${st.name}» (${token})`,
+          before: { qrToken: st.qrToken || null },
+          after: { qrToken: token, qrGeneratedAt: nowIso },
+        });
+        showToast(`تم توليد رمز QR فريد جديد للطالب «${st.name}»`);
+        return updated || null;
+      }, null),
+    [currentActor, appendActivityLog, runPermitted, showToast]
   );
 
   // Payments via repositories
@@ -5067,6 +5210,7 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
         newCenterEmptyMode,
         setNewCenterEmptyMode,
         centers,
+        branches,
         guardians,
         studentGuardians,
         students,
@@ -5133,6 +5277,8 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
         validateBackupJson,
         importBackupJson,
         resetDemoData,
+        verifyLocalMigrationData,
+        runCloudLocalMigration,
         selectedStudentId,
         setSelectedStudentId,
         selectedTeacherId,
@@ -5150,6 +5296,7 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
         bulkMoveStudentsToGroup,
         bulkDeactivateStudents,
         addStudentNote,
+        regenerateStudentQrCode,
         paymentDrawerOpen,
         paymentPreselectedStudentId,
         paymentPreselectedInvoiceId,

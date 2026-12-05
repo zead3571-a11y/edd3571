@@ -408,6 +408,31 @@ test('Phase 9: QR encoding/parsing & image data URL generation work deterministi
   assert.ok(dataUrl.startsWith('data:image/png;base64,'));
 });
 
+test('QR unique token generation embeds token and revokes rotated payloads', async () => {
+  const { generateUniqueQrToken } = await import('./qr/qrService');
+  const adapter = new LocalStorageAdapter({ storage: new MemStorage(), debounceMs: 0 });
+  const repos = createRepositories(adapter);
+  const baseStudent = repos.students.list()[0];
+
+  const token1 = generateUniqueQrToken();
+  const token2 = generateUniqueQrToken();
+  assert.match(token1, /^QR-[A-HJ-KM-NP-Z2-9]{4}-[A-HJ-KM-NP-Z2-9]{4}$/);
+  assert.notEqual(token1, token2);
+
+  const withToken1 = { ...baseStudent, qrToken: token1 };
+  const payload1 = encodeStudentQrPayload(withToken1);
+  assert.ok(payload1.endsWith(`:${token1}`));
+  assert.equal(parseStudentQrPayload(payload1, [withToken1])?.id, baseStudent.id);
+  assert.equal(parseStudentQrPayload(token1, [withToken1])?.id, baseStudent.id);
+
+  // Rotate token -> old QR card payload is revoked, while new payload & manual student code still work
+  const withToken2 = { ...baseStudent, qrToken: token2 };
+  const payload2 = encodeStudentQrPayload(withToken2);
+  assert.equal(parseStudentQrPayload(payload1, [withToken2]), undefined);
+  assert.equal(parseStudentQrPayload(payload2, [withToken2])?.id, baseStudent.id);
+  assert.equal(parseStudentQrPayload(baseStudent.code, [withToken2])?.id, baseStudent.id);
+});
+
 test('Phase 10: Biometric face matching enforces parent consent and owner-only settings toggle', async () => {
   const adapter = new LocalStorageAdapter({ storage: new MemStorage(), debounceMs: 0 });
   setActivePermissionActor({ userId: 'u-hamed', role: UserRole.OWNER, centerId: DEFAULT_CENTER_ID });

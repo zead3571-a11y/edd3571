@@ -62,6 +62,7 @@ export type PermissionResource =
   | 'subscription'
   | 'users'
   | 'centers'
+  | 'branches'
   | 'biometrics'
   | 'consents'
   | 'faceTemplates'
@@ -170,6 +171,7 @@ const RESOURCE_LABELS_AR: Record<PermissionResource, string> = {
   subscription: 'الاشتراك والباقات',
   users: 'المستخدمين والصلاحيات',
   centers: 'بيانات السنتر',
+  branches: 'فروع السنتر',
   biometrics: 'بصمة الوجه',
   consents: 'موافقات أولياء الأمور',
   faceTemplates: 'قوالب الوجوه',
@@ -410,6 +412,7 @@ export function can(
       resource === 'schedule' ||
       resource === 'rooms' ||
       resource === 'stages' ||
+      resource === 'branches' ||
       resource === 'notifications' ||
       resource === 'leads' ||
       resource === 'staffAttendance' ||
@@ -455,6 +458,7 @@ export function can(
       resource === 'schedule' ||
       resource === 'rooms' ||
       resource === 'stages' ||
+      resource === 'branches' ||
       resource === 'assessments' ||
       resource === 'notifications' ||
       resource === 'messageTemplates' ||
@@ -499,6 +503,7 @@ export function can(
       resource === 'schedule' ||
       resource === 'rooms' ||
       resource === 'stages' ||
+      resource === 'branches' ||
       resource === 'notifications' ||
       resource === 'consents' ||
       resource === 'faceTemplates' ||

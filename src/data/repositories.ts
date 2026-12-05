@@ -6,6 +6,7 @@ import {
   AssignmentSubmission,
   AttendanceRecord,
   AttendanceSession,
+  Branch,
   CashRegisterShift,
   Center,
   CenterSettings,
@@ -47,6 +48,11 @@ import {
   WebhookEventRecord,
 } from '../types/eduflow';
 import { DEFAULT_CENTER_ID } from './seedData';
+import {
+  BRANCH_SCOPED_ENTITY_KEYS,
+  defaultBranchIdForCenter,
+  ensureDefaultBranchForCenter,
+} from '../features/cloud/migrationVerifier';
 import { LocalStorageAdapter } from './localStorageAdapter';
 import { EntityCollectionsMap, EntityKey, StorageAdapter } from './storageAdapter';
 import {
@@ -140,6 +146,7 @@ export interface CreateRepositoriesOptions {
 
 const ENTITY_TO_RESOURCE: Record<EntityKey, PermissionResource> = {
   centers: 'centers',
+  branches: 'branches',
   users: 'users',
   guardians: 'guardians',
   studentGuardians: 'studentGuardians',
@@ -571,13 +578,32 @@ function createEntityRepository<K extends EntityKey, T extends BaseEntity>(
     create(data: Omit<T, 'id'> & { id?: string }): T {
       checkWritePermission('create', data);
       const current = getItems();
+      const centerId = data.centerId || DEFAULT_CENTER_ID;
+      const isBranchScoped = (BRANCH_SCOPED_ENTITY_KEYS as readonly string[]).includes(entityKey);
+      const branchIdValue = (data as unknown as { branchId?: string }).branchId;
+      const resolvedBranchId =
+        isBranchScoped && !branchIdValue
+          ? adapter.getCollection('branches').find((b) => b.centerId === centerId && b.isDefault)?.id ||
+            defaultBranchIdForCenter(centerId)
+          : branchIdValue;
       const raw: T = {
         ...data,
         id: data.id || generateId(idPrefix),
-        centerId: data.centerId || DEFAULT_CENTER_ID,
+        centerId,
+        ...(isBranchScoped ? { branchId: resolvedBranchId } : {}),
       } as T;
       const normalized = normalizeOnWrite ? normalizeOnWrite(raw, current) : raw;
       saveItems([normalized, ...current]);
+      if (entityKey === 'centers') {
+        const currentBranches = adapter.getCollection('branches');
+        const withDefault = ensureDefaultBranchForCenter(
+          normalized as unknown as Center,
+          currentBranches
+        );
+        if (withDefault !== currentBranches) {
+          adapter.setCollection('branches', withDefault);
+        }
+      }
       return normalized;
     },
 
@@ -648,6 +674,7 @@ function generateNextStudentCode(existing: Student[], centerId: string): string 
 export interface EduflowRepositories {
   adapter: StorageAdapter;
   centers: Repository<Center>;
+  branches: Repository<Branch>;
   users: Repository<SystemUser>;
   guardians: Repository<Guardian>;
   studentGuardians: Repository<StudentGuardianLink>;
@@ -718,6 +745,13 @@ export function createRepositories(
       adapter,
       'centers',
       'center',
+      undefined,
+      options
+    ),
+    branches: createEntityRepository<'branches', Branch>(
+      adapter,
+      'branches',
+      'br',
       undefined,
       options
     ),

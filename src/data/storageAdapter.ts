@@ -6,6 +6,7 @@ import {
   AssignmentSubmission,
   AttendanceRecord,
   AttendanceSession,
+  Branch,
   CashRegisterShift,
   Center,
   CenterSettings,
@@ -52,6 +53,7 @@ import {
   INITIAL_ASSIGNMENTS,
   INITIAL_ASSIGNMENT_SUBMISSIONS,
   INITIAL_ATTENDANCE_RECORDS,
+  INITIAL_BRANCHES,
   INITIAL_CASH_SHIFTS,
   INITIAL_CENTERS,
   INITIAL_CENTER_SETTINGS,
@@ -94,11 +96,13 @@ import {
   INITIAL_WEBHOOK_EVENTS,
   STAGES_LIST,
 } from './seedData';
+import { backfillBranchIds } from '../features/cloud/migrationVerifier';
 
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 
 export type EntityKey =
   | 'centers'
+  | 'branches'
   | 'users'
   | 'guardians'
   | 'studentGuardians'
@@ -142,6 +146,7 @@ export type EntityKey =
 
 export interface EntityCollectionsMap {
   centers: Center[];
+  branches: Branch[];
   users: SystemUser[];
   guardians: Guardian[];
   studentGuardians: StudentGuardianLink[];
@@ -203,6 +208,7 @@ export interface EduflowBackupPayload {
 
 export const ALL_ENTITY_KEYS: EntityKey[] = [
   'centers',
+  'branches',
   'users',
   'guardians',
   'studentGuardians',
@@ -250,9 +256,11 @@ function deepClone<T>(val: T): T {
 }
 
 export function createInitialCollections(): EntityCollectionsMap {
-  return deepClone({
-    centers: INITIAL_CENTERS,
-    users: INITIAL_USERS,
+  return backfillBranchIds(
+    deepClone({
+      centers: INITIAL_CENTERS,
+      branches: INITIAL_BRANCHES,
+      users: INITIAL_USERS,
     guardians: INITIAL_GUARDIANS,
     studentGuardians: INITIAL_STUDENT_GUARDIANS,
     students: INITIAL_STUDENTS,
@@ -292,7 +300,8 @@ export function createInitialCollections(): EntityCollectionsMap {
     pointEntries: INITIAL_POINT_ENTRIES,
     saasSubscriptions: INITIAL_SAAS_SUBSCRIPTIONS,
     saasPayments: INITIAL_SAAS_PAYMENTS,
-  });
+    })
+  );
 }
 
 export function createInitialMeta(): EduflowMetaMap {
@@ -334,6 +343,7 @@ export function migrateSnapshot(
 
   const merged: EntityCollectionsMap = {
     centers: Array.isArray(rawCollections.centers) ? rawCollections.centers : defaults.centers,
+    branches: Array.isArray(rawCollections.branches) ? rawCollections.branches : defaults.branches,
     users: Array.isArray(rawCollections.users) ? rawCollections.users : defaults.users,
     guardians: Array.isArray(rawCollections.guardians) ? rawCollections.guardians : defaults.guardians,
     studentGuardians: Array.isArray(rawCollections.studentGuardians)
@@ -546,9 +556,11 @@ export function migrateSnapshot(
       : defaultMeta.platformSettings,
   };
 
+  const branchBackfilled = backfillBranchIds(merged);
+
   return {
     schemaVersion: CURRENT_SCHEMA_VERSION,
-    collections: merged,
+    collections: branchBackfilled,
     meta,
   };
 }

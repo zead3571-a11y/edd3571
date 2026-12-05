@@ -79,11 +79,22 @@
     left: 0;
     right: 0;
     width: 90mm;
+    max-width: 90mm;
     margin: 0 auto;
     background: #FFFFFF;
-    padding: 6mm;
-    border: 1px solid #E2E8F0;
+    padding: 0;
+    border: 1px solid #CBD5E1;
+    border-radius: 10px;
     box-shadow: none;
+    direction: rtl;
+    box-sizing: border-box;
+    page-break-inside: avoid;
+    break-inside: avoid;
+    overflow: hidden;
+  }
+  #printable-student-card.card-a6 {
+    width: 105mm;
+    max-width: 105mm;
   }
   #printable-pdf-document {
     position: absolute;

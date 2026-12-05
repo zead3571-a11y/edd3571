@@ -259,7 +259,7 @@ export const Drawer: React.FC<{
         </div>
         <div className="flex-1 overflow-y-auto p-5 space-y-4">{children}</div>
         {footer && (
-          <div className="px-5 py-3.5 border-t border-[#E2E8F0] bg-white flex items-center justify-end gap-2.5 shrink-0">
+          <div className="px-5 py-3.5 border-t border-[#E2E8F0] bg-white flex flex-wrap items-center justify-end gap-2.5 shrink-0">
             {footer}
           </div>
         )}
@@ -286,9 +286,9 @@ export const Modal: React.FC<{
       aria-label={title}
     >
       <div
-        className={`bg-white border border-[#E2E8F0] rounded-[12px] w-full ${maxWidth} overflow-hidden shadow-xl`}
+        className={`bg-white border border-[#E2E8F0] rounded-[12px] w-full ${maxWidth} max-h-[92vh] flex flex-col overflow-hidden shadow-xl`}
       >
-        <div className="flex items-center justify-between px-5 py-4 border-b border-[#E2E8F0]">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-[#E2E8F0] shrink-0">
           <h2 className="text-base font-bold text-[#0F2A4A]">{title}</h2>
           <button
             type="button"
@@ -299,9 +299,9 @@ export const Modal: React.FC<{
             <X className="w-4 h-4" />
           </button>
         </div>
-        <div className="p-5 max-h-[75vh] overflow-y-auto">{children}</div>
+        <div className="p-5 flex-1 overflow-y-auto">{children}</div>
         {footer && (
-          <div className="px-5 py-3.5 border-t border-[#E2E8F0] bg-slate-50/70 flex items-center justify-end gap-2.5">
+          <div className="px-5 py-3.5 border-t border-[#E2E8F0] bg-slate-50/70 flex flex-wrap items-center justify-end gap-2.5 shrink-0">
             {footer}
           </div>
         )}

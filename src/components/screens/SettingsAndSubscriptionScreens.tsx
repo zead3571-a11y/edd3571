@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { useEduflow } from '../../context/EduflowContext';
 import { CenterSettings, IntegrationKey, MessageTemplate, ScreenId, UserRole } from '../../types/eduflow';
+import type { MigrationIntegrityReport } from '../../features/cloud/migrationVerifier';
 import { can, canAccessScreen } from '../../permissions/permissions';
 import {
   Button,
@@ -84,10 +85,15 @@ export const SettingsScreen: React.FC = () => {
     validateBackupJson,
     importBackupJson,
     resetDemoData,
+    verifyLocalMigrationData,
+    runCloudLocalMigration,
     changeMyPassword,
     navigate,
     showToast,
   } = useEduflow();
+
+  const [migrationReport, setMigrationReport] = useState<MigrationIntegrityReport | null>(null);
+  const [migratingCloud, setMigratingCloud] = useState(false);
 
   const [tab, setTab] = useState<
     | 'center'
@@ -839,6 +845,98 @@ export const SettingsScreen: React.FC = () => {
               </Button>
             </Card>
           </div>
+
+          {/* Pre-flight Integrity Check & Gradual Supabase Migration */}
+          <Card className="p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-bold text-[#0F2A4A]">
+                  فحص سلامة البيانات والترحيل السحابي (Supabase)
+                </h4>
+                <p className="text-xs text-[#5B6B80] mt-0.5">
+                  تحقق من تطابق المراجع وعزل السنتر والفرع الرئيسي قبل ترحيل بيانات LocalStorage إلى PostgreSQL/Supabase.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon={<Shield className="w-4 h-4 text-[#0F766E]" />}
+                  onClick={() => {
+                    const report = verifyLocalMigrationData();
+                    setMigrationReport(report);
+                    showToast(
+                      report.valid
+                        ? 'فحص سلامة البيانات سليم وجاهز للترحيل السحابي'
+                        : `تم رصد ${report.issues.length} ملاحظات في فحص البيانات`,
+                      report.valid ? 'success' : 'error'
+                    );
+                  }}
+                >
+                  فحص جاهزية البيانات
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={migratingCloud}
+                  icon={<Upload className="w-4 h-4" />}
+                  onClick={async () => {
+                    setMigratingCloud(true);
+                    try {
+                      const report = verifyLocalMigrationData();
+                      setMigrationReport(report);
+                      await runCloudLocalMigration();
+                    } finally {
+                      setMigratingCloud(false);
+                    }
+                  }}
+                >
+                  {migratingCloud ? 'جاري الترحيل...' : 'ترحيل إلى Supabase'}
+                </Button>
+              </div>
+            </div>
+
+            {migrationReport && (
+              <div className="p-3.5 rounded-[10px] bg-[#F4F7FA] border border-[#E2E8F0] space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-[#0F2A4A]">
+                    نتيجة الفحص للسنتر ({migrationReport.centerId})
+                  </span>
+                  <span
+                    className={`font-bold ${
+                      migrationReport.valid ? 'text-[#065F46]' : 'text-[#991B1B]'
+                    }`}
+                  >
+                    {migrationReport.valid ? 'سليم وجاهز للترحيل' : 'يتطلب مراجعة'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 tabular-nums">
+                  <div>
+                    <span className="text-[#5B6B80]">الفروع:</span>{' '}
+                    <span className="font-bold text-[#0F2A4A]">{migrationReport.counts.branches ?? 0}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#5B6B80]">الطلاب:</span>{' '}
+                    <span className="font-bold text-[#0F2A4A]">{migrationReport.counts.students ?? 0}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#5B6B80]">المجموعات:</span>{' '}
+                    <span className="font-bold text-[#0F2A4A]">{migrationReport.counts.groups ?? 0}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#5B6B80]">الفواتير:</span>{' '}
+                    <span className="font-bold text-[#0F2A4A]">{migrationReport.counts.invoices ?? 0}</span>
+                  </div>
+                </div>
+                {migrationReport.issues.length > 0 && (
+                  <ul className="space-y-1 text-[#991B1B] list-disc pr-4">
+                    {migrationReport.issues.map((issue, idx) => (
+                      <li key={idx}>{issue.message}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </Card>
 
           {/* Owner-only Demo Mode Switcher Flag */}
           {authSession?.role === UserRole.OWNER && (

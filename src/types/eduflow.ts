@@ -76,6 +76,17 @@ export interface Center {
   createdAt: string;
 }
 
+export interface Branch {
+  id: string;
+  centerId: string;
+  name: string;
+  isDefault: boolean;
+  status: 'active' | 'inactive';
+  address?: string;
+  phone?: string;
+  createdAt: string;
+}
+
 export interface StudentNote {
   id: string;
   date: string;
@@ -91,6 +102,7 @@ export interface StudentParentInfo {
 export interface Guardian {
   id: string;
   centerId: string;
+  branchId?: string;
   userId?: string;
   name: string;
   email: string;
@@ -101,6 +113,7 @@ export interface Guardian {
 export interface StudentGuardianLink {
   id: string;
   centerId: string;
+  branchId?: string;
   studentId: string;
   guardianId: string;
   guardianUserId?: string;
@@ -118,6 +131,7 @@ export interface StandingDiscountConfig {
 export interface Student {
   id: string;
   centerId: string;
+  branchId?: string;
   userId?: string;
   code: string;
   fullName: string;
@@ -138,6 +152,8 @@ export interface Student {
   paymentStatus: PaymentStatus;
   lastAttendance: string;
   attendanceRate: number;
+  qrToken?: string;
+  qrGeneratedAt?: string;
   notes: StudentNote[];
   createdAt: string;
 }
@@ -153,6 +169,7 @@ export interface TeacherCompensation {
 export interface Teacher {
   id: string;
   centerId: string;
+  branchId?: string;
   name: string;
   phone: string;
   subjects: string[];
@@ -167,6 +184,7 @@ export interface Teacher {
 export interface Room {
   id: string;
   centerId?: string;
+  branchId?: string;
   name: string;
   capacity: number;
 }
@@ -174,6 +192,7 @@ export interface Room {
 export interface Group {
   id: string;
   centerId: string;
+  branchId?: string;
   name: string;
   subject: string;
   teacherId: string;
@@ -207,6 +226,7 @@ export interface AttendanceEntry {
 export interface AttendanceSession {
   id: string;
   centerId: string;
+  branchId?: string;
   groupId: string;
   teacherId?: string;
   date: string;
@@ -222,6 +242,7 @@ export interface AttendanceSession {
 export interface AttendanceRecord {
   id: string;
   centerId: string;
+  branchId?: string;
   sessionId: string;
   studentId: string;
   status: AttendanceStatus;
@@ -244,6 +265,7 @@ export interface DiscountLine {
 export interface DiscountRecord {
   id: string;
   centerId: string;
+  branchId?: string;
   studentId: string;
   invoiceId?: string;
   title: string;
@@ -259,6 +281,7 @@ export interface DiscountRecord {
 export interface Invoice {
   id: string;
   centerId: string;
+  branchId?: string;
   number: string;
   invoiceNumber: string;
   studentId: string;
@@ -287,6 +310,7 @@ export interface PaymentMethodType {
 export interface PaymentRecord {
   id: string;
   centerId: string;
+  branchId?: string;
   receiptNumber: string;
   invoiceId: string;
   studentId: string;
@@ -304,6 +328,7 @@ export type ExpenseCategory = 'إيجار' | 'كهرباء' | 'رواتب' | 'م
 export interface Expense {
   id: string;
   centerId: string;
+  branchId?: string;
   date: string;
   category: ExpenseCategory;
   description: string;
@@ -322,6 +347,7 @@ export interface SettlementManualLine {
 export interface SettlementRecord {
   id: string;
   centerId: string;
+  branchId?: string;
   teacherId: string;
   month: string;
   monthKey?: string;
@@ -346,6 +372,7 @@ export interface SettlementRecord {
 export interface OutboxMessage {
   id: string;
   centerId: string;
+  branchId?: string;
   studentId?: string;
   recipientName: string;
   recipientPhone: string;
@@ -373,6 +400,7 @@ export interface AssessmentGrade {
 export interface Assessment {
   id: string;
   centerId: string;
+  branchId?: string;
   title: string;
   type: AssessmentType;
   groupId: string;
@@ -385,6 +413,7 @@ export interface Assessment {
 export interface ActivityLogEntry {
   id: string;
   centerId: string;
+  branchId?: string;
   actorId: string;
   actorName: string;
   actorRole: UserRole | string;
@@ -400,6 +429,7 @@ export interface ActivityLogEntry {
 export interface ConsentRecord {
   id: string;
   centerId: string;
+  branchId?: string;
   studentId: string;
   parentPhone: string;
   type: 'biometric_face' | 'messaging';
@@ -412,6 +442,7 @@ export interface ConsentRecord {
 export interface FaceTemplateRecord {
   id: string;
   centerId: string;
+  branchId?: string;
   studentId: string;
   descriptorHash: string;
   enrolledAt: string;
@@ -441,6 +472,7 @@ export interface MessageTemplate {
 export interface SystemUser {
   id: string;
   centerId: string;
+  branchId?: string;
   name: string;
   email: string;
   phone: string;
@@ -460,6 +492,7 @@ export interface SystemUser {
 export interface AuthSession {
   userId: string;
   centerId: string;
+  branchId?: string;
   role: UserRole;
   name: string;
   teacherId?: string;
@@ -484,6 +517,7 @@ export interface ReceiptFormatSettings {
 }
 
 export interface CenterSettings {
+  activeBranchId?: string;
   name: string;
   governorate: string;
   city: string;
@@ -612,6 +646,7 @@ export interface ScheduledJobRunRecord {
 export interface FileAssetRecord {
   id: string;
   centerId: string;
+  branchId?: string;
   name: string;
   mimeType: string;
   sizeBytes: number;
@@ -625,6 +660,7 @@ export interface FileAssetRecord {
 export interface LessonItem {
   id: string;
   centerId: string;
+  branchId?: string;
   title: string;
   groupId: string;
   teacherId: string;
@@ -651,6 +687,7 @@ export interface OnlineExamQuestion {
 export interface OnlineExam {
   id: string;
   centerId: string;
+  branchId?: string;
   title: string;
   groupId: string;
   teacherId: string;
@@ -664,6 +701,7 @@ export interface OnlineExam {
 export interface OnlineExamAttempt {
   id: string;
   centerId: string;
+  branchId?: string;
   examId: string;
   studentId: string;
   answers: number[];
@@ -676,6 +714,7 @@ export interface OnlineExamAttempt {
 export interface Assignment {
   id: string;
   centerId: string;
+  branchId?: string;
   title: string;
   description: string;
   groupId: string;
@@ -689,6 +728,7 @@ export interface Assignment {
 export interface AssignmentSubmission {
   id: string;
   centerId: string;
+  branchId?: string;
   assignmentId: string;
   studentId: string;
   answerText: string;
@@ -702,6 +742,7 @@ export interface AssignmentSubmission {
 export interface CashRegisterShift {
   id: string;
   centerId: string;
+  branchId?: string;
   status: 'open' | 'closed';
   openedAt: string;
   openedBy: string;
@@ -723,6 +764,7 @@ export interface CashRegisterShift {
 export interface InventoryItem {
   id: string;
   centerId: string;
+  branchId?: string;
   name: string;
   category: 'مذكرة' | 'كتاب' | 'أدوات' | 'أخرى';
   stage: string;
@@ -738,6 +780,7 @@ export interface InventoryItem {
 export interface InventoryTransaction {
   id: string;
   centerId: string;
+  branchId?: string;
   itemId: string;
   itemName: string;
   type: 'restock' | 'sale' | 'issue' | 'adjustment';
@@ -758,6 +801,7 @@ export type RegistrationLeadStatus = 'new' | 'contacted' | 'trial' | 'converted'
 export interface RegistrationLead {
   id: string;
   centerId: string;
+  branchId?: string;
   ticketCode: string;
   studentName: string;
   stage: string;
@@ -776,6 +820,7 @@ export interface RegistrationLead {
 export interface StaffAttendanceRecord {
   id: string;
   centerId: string;
+  branchId?: string;
   userId: string;
   staffName: string;
   role: string;
@@ -790,6 +835,7 @@ export interface StaffAttendanceRecord {
 export interface StaffPayrollRecord {
   id: string;
   centerId: string;
+  branchId?: string;
   userId: string;
   staffName: string;
   role: string;
@@ -821,6 +867,7 @@ export interface InstallmentItem {
 export interface InstallmentPlan {
   id: string;
   centerId: string;
+  branchId?: string;
   studentId: string;
   invoiceId?: string;
   title: string;
@@ -834,6 +881,7 @@ export interface InstallmentPlan {
 export interface GamificationPointEntry {
   id: string;
   centerId: string;
+  branchId?: string;
   studentId: string;
   points: number;
   category: 'attendance' | 'exam' | 'assignment' | 'behavior' | 'bonus' | 'redeem';

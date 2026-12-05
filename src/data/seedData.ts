@@ -6,6 +6,7 @@ import {
   AssignmentSubmission,
   AttendanceRecord,
   AttendanceSession,
+  Branch,
   CashRegisterShift,
   Center,
   CenterSettings,
@@ -50,6 +51,7 @@ import {
 } from '../types/eduflow';
 
 export const DEFAULT_CENTER_ID = 'center-hamed-elbailey';
+export const DEFAULT_BRANCH_ID = `${DEFAULT_CENTER_ID}:default`;
 export const PLATFORM_CENTER_ID = 'platform';
 
 export const STAGES_LIST = [
@@ -78,6 +80,19 @@ export const INITIAL_CENTERS: Center[] = [
     ownerUserId: 'u-hamed',
     ownerName: 'مسيو حامد البيلي',
     ownerEmail: 'hamed@hamed-elbailey.demo',
+    createdAt: '2026-11-16T00:00:00.000Z',
+  },
+];
+
+export const INITIAL_BRANCHES: Branch[] = [
+  {
+    id: DEFAULT_BRANCH_ID,
+    centerId: DEFAULT_CENTER_ID,
+    name: 'الفرع الرئيسي',
+    isDefault: true,
+    status: 'active',
+    address: '',
+    phone: '',
     createdAt: '2026-11-16T00:00:00.000Z',
   },
 ];

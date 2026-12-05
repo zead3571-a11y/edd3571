@@ -54,6 +54,7 @@ import { formatDateDDMMYYYY, formatEGP, formatNumber } from '../../utils/eduflow
 import { buildStudentParentReportPdf } from '../../utils/pdfExportLogic';
 import { buildStudentsCsv, downloadCsvFile } from '../../features/export/excelExport';
 import { encodeStudentQrPayload, generateQrDataUrl } from '../../features/qr/qrService';
+import { PrintableStudentCard, StudentCardFormat } from '../print/PrintableStudentCard';
 import {
   getActiveFaceTemplate,
   hasActiveBiometricConsent,
@@ -1048,6 +1049,7 @@ export const StudentProfileScreen: React.FC = () => {
     openEditStudent,
     openRecordPayment,
     addStudentNote,
+    regenerateStudentQrCode,
     showToast,
   } = useEduflow();
 
@@ -1060,9 +1062,11 @@ export const StudentProfileScreen: React.FC = () => {
     useState<GamificationPointEntry['category']>('behavior');
   const [pointReason, setPointReason] = useState('');
 
-  // QR Card Modal
+  // QR Card Modal & Utility State
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState('');
+  const [cardFormat, setCardFormat] = useState<StudentCardFormat>('compact');
+  const [qrPayloadCopied, setQrPayloadCopied] = useState(false);
 
   // Portal Account One-Time Code Reveal & Regenerate Confirm
   const [revealedCode, setRevealedCode] = useState<string | null>(null);
@@ -1089,11 +1093,16 @@ export const StudentProfileScreen: React.FC = () => {
     'gamification',
     centerSettings
   );
+  const effectiveTab =
+    (activeTab === 'payments' && !canViewFinancialTabs) ||
+    (activeTab === 'portal' && !canViewPortalTab)
+      ? 'overview'
+      : activeTab;
 
   const student = students.find((s) => s.id === selectedStudentId) || students[0];
 
   useEffect(() => {
-    if (!qrModalOpen || !student) return;
+    if (!student || (!qrModalOpen && effectiveTab !== 'overview')) return;
     let active = true;
     generateQrDataUrl(encodeStudentQrPayload(student))
       .then((url) => {
@@ -1105,7 +1114,7 @@ export const StudentProfileScreen: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [qrModalOpen, student]);
+  }, [qrModalOpen, effectiveTab, student?.id, student?.code, student?.qrToken]);
 
   useEffect(() => {
     if (!faceCameraOpen) return;
@@ -1148,11 +1157,28 @@ export const StudentProfileScreen: React.FC = () => {
     .sort((a, b) => new Date(b.lastSeenAt).getTime() - new Date(a.lastSeenAt).getTime());
 
   const payChip = paymentStatusChipProps(student.paymentStatus);
-  const effectiveTab =
-    (activeTab === 'payments' && !canViewFinancialTabs) ||
-    (activeTab === 'portal' && !canViewPortalTab)
-      ? 'overview'
-      : activeTab;
+
+  const qrPayload = encodeStudentQrPayload(student);
+
+  const handleDownloadQrImage = () => {
+    if (!qrDataUrl) return;
+    const anchor = document.createElement('a');
+    anchor.href = qrDataUrl;
+    anchor.download = `${student.code}-${student.qrToken || 'qr'}.png`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    showToast(`تم تنزيل صورة QR للطالب ${student.name}`, 'success');
+  };
+
+  const handleCopyQrPayload = () => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      navigator.clipboard.writeText(qrPayload).catch(() => {});
+    }
+    setQrPayloadCopied(true);
+    setTimeout(() => setQrPayloadCopied(false), 2000);
+    showToast('تم نسخ رمز قراءة الحضور QR', 'success');
+  };
 
   return (
     <div className="space-y-5">
@@ -1381,6 +1407,110 @@ export const StudentProfileScreen: React.FC = () => {
               <StatusChip tone="success" label="مفعّل تلقائياً في الفواتير" />
             </Card>
           )}
+
+          {/* Unique Classroom Attendance QR Utility */}
+          <Card className="p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[#0F2A4A] flex items-center gap-2">
+                  <QrCode className="w-4 h-4 text-[#0F766E]" />
+                  <span>أداة رمز QR الفريد للحضور الصفّي</span>
+                </h3>
+                <p className="text-xs text-[#5B6B80] mt-0.5">
+                  رمز فريد لتسجيل حضور الطالب بسرعة داخل القاعة. إعادة التوليد تُبطل أي بطاقة سابقة تلقائياً.
+                </p>
+              </div>
+              <div className="text-xs font-bold text-[#5B6B80] tabular-nums">
+                {student.qrToken ? (
+                  <span className="text-[#065F46]">رمز فريد نشط · {student.qrToken}</span>
+                ) : (
+                  <span>الرمز الافتراضي · {student.code}</span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-center sm:items-start gap-4 p-3.5 rounded-[10px] bg-[#F4F7FA] border border-[#E2E8F0]">
+              <div className="shrink-0">
+                {qrDataUrl ? (
+                  <img
+                    src={qrDataUrl}
+                    alt={`معاينة رمز QR للطالب ${student.name}`}
+                    className="w-28 h-28 rounded-[10px] border border-[#CBD5E1] bg-white p-1.5"
+                  />
+                ) : (
+                  <div className="w-28 h-28 rounded-[10px] border border-[#CBD5E1] bg-white flex items-center justify-center text-[11px] text-[#5B6B80]">
+                    جاري التجهيز...
+                  </div>
+                )}
+              </div>
+
+              <div className="flex-1 min-w-0 w-full space-y-2 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <span className="text-[#5B6B80] block">المعرّف الفريد للرمز</span>
+                    <span className="font-bold text-[#0F2A4A] tabular-nums" dir="ltr">
+                      {student.qrToken || 'افتراضي (بكود الطالب)'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#5B6B80] block">تاريخ آخر توليد</span>
+                    <span className="font-semibold text-[#1E293B] tabular-nums">
+                      {student.qrGeneratedAt
+                        ? formatDateDDMMYYYY(new Date(student.qrGeneratedAt))
+                        : 'إصدار افتراضي'}
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <span className="text-[#5B6B80] block">بيانات المسح الضوئي (Payload)</span>
+                  <code
+                    dir="ltr"
+                    className="block mt-1 px-2.5 py-1.5 rounded-[8px] bg-white border border-[#E2E8F0] text-[11px] text-[#0F2A4A] font-mono truncate select-all"
+                  >
+                    {qrPayload}
+                  </code>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {canUpdateStudent && (
+                <Button
+                  size="sm"
+                  icon={<RefreshCw className="w-4 h-4" />}
+                  onClick={() => regenerateStudentQrCode(student.id)}
+                >
+                  {student.qrToken ? 'إعادة توليد رمز QR فريد' : 'توليد رمز QR فريد'}
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<Printer className="w-4 h-4" />}
+                onClick={() => setQrModalOpen(true)}
+              >
+                معاينة وطباعة البطاقة
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!qrDataUrl}
+                icon={<Download className="w-4 h-4" />}
+                onClick={handleDownloadQrImage}
+              >
+                تحميل PNG
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={qrPayloadCopied ? <Check className="w-4 h-4 text-[#065F46]" /> : <Copy className="w-4 h-4" />}
+                onClick={handleCopyQrPayload}
+              >
+                {qrPayloadCopied ? 'تم النسخ' : 'نسخ كود QR'}
+              </Button>
+            </div>
+          </Card>
 
           {/* Biometric Consent & Face Enrollment Card (Phase 10) */}
           <Card className="p-5 space-y-4">
@@ -1984,15 +2114,23 @@ export const StudentProfileScreen: React.FC = () => {
         );
       })()}
 
-      {/* Student QR Card Modal (Phase 9) */}
+      {/* Student QR Card Modal (Printable #printable-student-card) */}
       <Modal
         open={qrModalOpen}
         onClose={() => setQrModalOpen(false)}
-        title={`بطاقة الطالب — ${student.name}`}
+        title={`بطاقة هوية الطالب — ${student.name}`}
         footer={
           <>
             <Button variant="secondary" onClick={() => setQrModalOpen(false)}>
               إغلاق
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={!qrDataUrl}
+              icon={<Download className="w-4 h-4" />}
+              onClick={handleDownloadQrImage}
+            >
+              تحميل PNG
             </Button>
             <Button
               icon={<Printer className="w-4 h-4" />}
@@ -2003,48 +2141,51 @@ export const StudentProfileScreen: React.FC = () => {
           </>
         }
       >
-        <div
-          id="printable-student-card"
-          className="p-5 rounded-[12px] border-2 border-[#0F2A4A] bg-white space-y-4 text-center"
-        >
-          <div className="border-b border-[#E2E8F0] pb-3">
-            <p className="text-xs font-bold text-[#0F766E]">{centerSettings.name}</p>
-            <h4 className="text-lg font-bold text-[#0F2A4A] mt-0.5">{student.name}</h4>
-            <p className="text-xs text-[#5B6B80]">{student.stage}</p>
-          </div>
-
-          <div className="flex justify-center">
-            {qrDataUrl ? (
-              <img
-                src={qrDataUrl}
-                alt={`رمز QR للطالب ${student.name}`}
-                className="w-44 h-44 border border-[#E2E8F0] rounded-[10px] p-2 bg-white"
-              />
-            ) : (
-              <div className="w-44 h-44 rounded-[10px] bg-slate-100 flex items-center justify-center text-xs text-[#5B6B80]">
-                جاري إنشاء QR...
-              </div>
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E2E8F0] print:hidden">
+            <div className="inline-flex rounded-[8px] border border-[#CBD5E1] p-0.5 bg-[#F4F7FA]">
+              <button
+                type="button"
+                onClick={() => setCardFormat('compact')}
+                className={`px-3 py-1.5 rounded-[6px] text-xs font-bold transition-colors cursor-pointer ${
+                  cardFormat === 'compact'
+                    ? 'bg-[#0F2A4A] text-white'
+                    : 'text-[#5B6B80] hover:text-[#0F2A4A]'
+                }`}
+              >
+                بطاقة قياسية 90×58 مم
+              </button>
+              <button
+                type="button"
+                onClick={() => setCardFormat('a6')}
+                className={`px-3 py-1.5 rounded-[6px] text-xs font-bold transition-colors cursor-pointer ${
+                  cardFormat === 'a6'
+                    ? 'bg-[#0F2A4A] text-white'
+                    : 'text-[#5B6B80] hover:text-[#0F2A4A]'
+                }`}
+              >
+                بطاقة كبيرة A6
+              </button>
+            </div>
+            {canUpdateStudent && (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<RefreshCw className="w-3.5 h-3.5" />}
+                onClick={() => regenerateStudentQrCode(student.id)}
+              >
+                توليد رمز فريد جديد
+              </Button>
             )}
           </div>
 
-          <div className="p-3 rounded-[8px] bg-[#F4F7FA] border border-[#E2E8F0] space-y-1 text-xs">
-            <div className="flex justify-between">
-              <span className="text-[#5B6B80]">كود الطالب:</span>
-              <span className="font-bold text-[#0F2A4A] tabular-nums" dir="ltr">
-                {student.code}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-[#5B6B80]">المجموعات:</span>
-              <span className="font-semibold text-[#1E293B]">
-                {studentGroups.map((g) => g.subject).join(' · ') || '—'}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-[#5B6B80]">هاتف ولي الأمر:</span>
-              <span className="font-bold tabular-nums">{student.parentPhone || 'غير مسجل'}</span>
-            </div>
-          </div>
+          <PrintableStudentCard
+            student={student}
+            centerSettings={centerSettings}
+            groups={studentGroups}
+            qrDataUrl={qrDataUrl}
+            format={cardFormat}
+          />
         </div>
       </Modal>
 
