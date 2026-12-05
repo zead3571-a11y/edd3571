@@ -51,6 +51,7 @@ import { formatEGP, formatNumber, interpolateTemplate } from '../../utils/eduflo
 export const SettingsScreen: React.FC = () => {
   const {
     authSession,
+    currentUser,
     currentActor,
     demoMode,
     setDemoMode,
@@ -87,6 +88,12 @@ export const SettingsScreen: React.FC = () => {
     resetDemoData,
     verifyLocalMigrationData,
     runCloudLocalMigration,
+    cloudSession,
+    signInCloudAccount,
+    registerAndClaimCloudCenter,
+    signOutCloudAccount,
+    syncCloudStudentsNow,
+    runPilotMigration,
     changeMyPassword,
     navigate,
     showToast,
@@ -94,6 +101,18 @@ export const SettingsScreen: React.FC = () => {
 
   const [migrationReport, setMigrationReport] = useState<MigrationIntegrityReport | null>(null);
   const [migratingCloud, setMigratingCloud] = useState(false);
+  const [pilotMigrateBusy, setPilotMigrateBusy] = useState(false);
+  const [pilotResult, setPilotResult] = useState<{
+    ok: boolean;
+    verified?: boolean;
+    centerId?: string;
+    defaultBranchId?: string;
+    remoteCounts?: Record<string, number>;
+    error?: string;
+  } | null>(null);
+  const [cloudEmail, setCloudEmail] = useState(currentUser?.email || '');
+  const [cloudPassword, setCloudPassword] = useState('');
+  const [cloudAuthBusy, setCloudAuthBusy] = useState(false);
 
   const [tab, setTab] = useState<
     | 'center'
@@ -845,6 +864,166 @@ export const SettingsScreen: React.FC = () => {
               </Button>
             </Card>
           </div>
+
+          {/* Cloud Session, Centers/Branches & Pilot Migration (Sprint 2) */}
+          <Card className="p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-bold text-[#0F2A4A]">
+                  الربط السحابي ومزامنة الطلاب (Supabase)
+                </h4>
+                <p className="text-xs text-[#5B6B80] mt-0.5">
+                  ربط حساب السنتر بقاعدة Supabase لتنفيذ الترحيل التجريبي للطلاب والفرع الرئيسي والمزامنة الفورية بين الأجهزة.
+                </p>
+              </div>
+              {cloudSession.connected && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={cloudSession.syncing}
+                    onClick={async () => {
+                      const res = await syncCloudStudentsNow();
+                      if (res.ok) {
+                        showToast(`تمت مزامنة ${res.count ?? 0} طالب من Supabase بنجاح`);
+                      } else if (res.error) {
+                        showToast(res.error, 'error');
+                      }
+                    }}
+                  >
+                    {cloudSession.syncing ? 'جاري المزامنة...' : 'مزامنة الطلاب'}
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={pilotMigrateBusy}
+                    icon={<Upload className="w-4 h-4" />}
+                    onClick={async () => {
+                      setPilotMigrateBusy(true);
+                      try {
+                        const res = await runPilotMigration();
+                        setPilotResult(res);
+                      } finally {
+                        setPilotMigrateBusy(false);
+                      }
+                    }}
+                  >
+                    {pilotMigrateBusy ? 'جاري الترحيل التجريبي...' : 'ترحيل تجريبي (Pilot Migration)'}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void signOutCloudAccount()}
+                  >
+                    فصل الجلسة السحابية
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            {!cloudSession.connected ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end pt-1">
+                <Field label="البريد الإلكتروني السحابي" htmlFor="cloud-email">
+                  <TextInput
+                    id="cloud-email"
+                    type="email"
+                    dir="ltr"
+                    placeholder="owner@center.edu.eg"
+                    value={cloudEmail}
+                    onChange={(e) => setCloudEmail(e.target.value)}
+                  />
+                </Field>
+                <Field label="كلمة المرور السحابية" htmlFor="cloud-pass">
+                  <TextInput
+                    id="cloud-pass"
+                    type="password"
+                    dir="ltr"
+                    placeholder="••••••••"
+                    value={cloudPassword}
+                    onChange={(e) => setCloudPassword(e.target.value)}
+                  />
+                </Field>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={cloudAuthBusy}
+                  onClick={async () => {
+                    setCloudAuthBusy(true);
+                    try {
+                      await signInCloudAccount(cloudEmail, cloudPassword);
+                    } finally {
+                      setCloudAuthBusy(false);
+                    }
+                  }}
+                >
+                  دخول سحابي
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={cloudAuthBusy}
+                  onClick={async () => {
+                    setCloudAuthBusy(true);
+                    try {
+                      await registerAndClaimCloudCenter(cloudEmail, cloudPassword, authSession?.name);
+                    } finally {
+                      setCloudAuthBusy(false);
+                    }
+                  }}
+                >
+                  ربط وإنشاء السنتر السحابي
+                </Button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 rounded-[10px] bg-[#F4F7FA] border border-[#E2E8F0] text-xs">
+                <div>
+                  <span className="text-[#5B6B80] block">الحساب السحابي</span>
+                  <span className="font-bold text-[#0F2A4A]" dir="ltr">
+                    {cloudSession.email}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[#5B6B80] block">معرّف السنتر (Tenant)</span>
+                  <span className="font-bold text-[#0F2A4A]" dir="ltr">
+                    {cloudSession.centerId}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[#5B6B80] block">الفرع الافتراضي المرتبط</span>
+                  <span className="font-bold text-[#0F2A4A]" dir="ltr">
+                    {cloudSession.branchId}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {pilotResult && (
+              <div className="p-3.5 rounded-[10px] bg-[#F4F7FA] border border-[#E2E8F0] space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-[#0F2A4A]">
+                    نتيجة الترحيل التجريبي (Centers + Branches + Students)
+                  </span>
+                  <span className={`font-bold ${pilotResult.ok ? 'text-[#065F46]' : 'text-[#991B1B]'}`}>
+                    {pilotResult.ok ? 'مكتمل ومتطابق بدون تكرار' : 'تعذر الترحيل'}
+                  </span>
+                </div>
+                {pilotResult.ok && pilotResult.remoteCounts && (
+                  <div className="grid grid-cols-3 gap-2 tabular-nums">
+                    <div>
+                      <span className="text-[#5B6B80]">السناتر:</span>{' '}
+                      <span className="font-bold text-[#0F2A4A]">{pilotResult.remoteCounts.centers ?? 0}</span>
+                    </div>
+                    <div>
+                      <span className="text-[#5B6B80]">الفروع:</span>{' '}
+                      <span className="font-bold text-[#0F2A4A]">{pilotResult.remoteCounts.branches ?? 0}</span>
+                    </div>
+                    <div>
+                      <span className="text-[#5B6B80]">الطلاب:</span>{' '}
+                      <span className="font-bold text-[#0F2A4A]">{pilotResult.remoteCounts.students ?? 0}</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </Card>
 
           {/* Pre-flight Integrity Check & Gradual Supabase Migration */}
           <Card className="p-5 space-y-4">

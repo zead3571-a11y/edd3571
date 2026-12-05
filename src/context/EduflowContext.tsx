@@ -150,12 +150,40 @@ import {
 import { generateUniqueQrToken } from '../features/qr/qrService';
 import {
   MigrationIntegrityReport,
+  defaultBranchIdForCenter,
   verifyMigrationIntegrity,
 } from '../features/cloud/migrationVerifier';
 import {
+  applyRealtimeStudentEvent,
+  buildPilotMigrationPayload,
+  mapStudentToSupabaseRow,
+  mergeRemoteCentersAndBranches,
+  mergeRemoteStudentsIntoLocal,
+  SupabaseBranchRow,
+  SupabaseCenterRow,
+  SupabaseStudentRow,
+} from '../features/cloud/studentsCloudService';
+import {
   getSupabaseAccessToken,
+  getSupabaseSessionSummary,
   isSupabaseBrowserConfigured,
+  signInSupabaseEmailPassword,
+  signOutSupabase,
+  signUpSupabaseEmailPassword,
+  subscribeToCenterStudentsRealtime,
 } from '../lib/supabaseClient';
+
+export interface CloudSessionState {
+  configured: boolean;
+  connected: boolean;
+  needsClaim: boolean;
+  email: string | null;
+  centerId: string | null;
+  branchId: string | null;
+  realtimeConnected: boolean;
+  syncing: boolean;
+  lastSyncedAt: string | null;
+}
 
 export interface ToastMessage {
   id: string;
@@ -410,6 +438,31 @@ interface EduflowContextValue {
     error?: string;
     expectedCounts?: Record<string, number>;
     remoteCounts?: Record<string, number>;
+  }>;
+  cloudSession: CloudSessionState;
+  signInCloudAccount: (
+    email: string,
+    password: string
+  ) => Promise<{ ok: boolean; error?: string; needsClaim?: boolean }>;
+  registerAndClaimCloudCenter: (
+    email: string,
+    password: string,
+    ownerName?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  signOutCloudAccount: () => Promise<void>;
+  syncCloudStudentsNow: () => Promise<{
+    ok: boolean;
+    count?: number;
+    error?: string;
+  }>;
+  runPilotMigration: () => Promise<{
+    ok: boolean;
+    verified?: boolean;
+    centerId?: string;
+    defaultBranchId?: string;
+    expectedCounts?: Record<string, number>;
+    remoteCounts?: Record<string, number>;
+    error?: string;
   }>;
 
   // Selected entities & global drawers/modals
@@ -894,6 +947,18 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ? previewRole
     : authSession?.role || UserRole.OWNER;
 
+  const [cloudSession, setCloudSession] = useState<CloudSessionState>(() => ({
+    configured: isSupabaseBrowserConfigured(),
+    connected: false,
+    needsClaim: false,
+    email: null,
+    centerId: null,
+    branchId: null,
+    realtimeConnected: false,
+    syncing: false,
+    lastSyncedAt: null,
+  }));
+
   const currentActor: PermissionActor | null = useMemo(() => {
     if (studentAuthSession) {
       return {
@@ -904,6 +969,12 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
       };
     }
     if (!authSession) return null;
+    const effectiveCenterId =
+      cloudSession.connected &&
+      cloudSession.centerId &&
+      authSession.role !== UserRole.SUPER_ADMIN
+        ? cloudSession.centerId
+        : authSession.centerId;
     if (canUseRoleSwitcher && previewRole) {
       const previewTeacherId =
         authSession.teacherId ||
@@ -917,7 +988,7 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return {
         userId: authSession.userId,
         role: previewRole,
-        centerId: authSession.centerId,
+        centerId: effectiveCenterId,
         teacherId: previewRole === UserRole.TEACHER ? previewTeacherId : undefined,
         guardianId:
           previewRole === UserRole.PARENT
@@ -932,13 +1003,20 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return {
       userId: authSession.userId,
       role: authSession.role,
-      centerId: authSession.centerId,
+      centerId: effectiveCenterId,
       teacherId: authSession.teacherId,
       studentId: authSession.studentId,
       guardianId: authSession.guardianId,
       parentPhone: authSession.parentPhone,
     };
-  }, [authSession, studentAuthSession, canUseRoleSwitcher, previewRole]);
+  }, [
+    authSession,
+    studentAuthSession,
+    canUseRoleSwitcher,
+    previewRole,
+    cloudSession.connected,
+    cloudSession.centerId,
+  ]);
 
   // Keep repository enforcement strictly synchronized with the active actor
   setActivePermissionActor(currentActor);
@@ -1716,6 +1794,510 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
     showToast('تمت إعادة تعيين البيانات التجريبية بنجاح', 'info');
   }, [appendActivityLog, showToast]);
 
+  const applyCloudCenterAndStudents = useCallback(
+    (params: {
+      centerId: string;
+      centers?: SupabaseCenterRow[];
+      branches?: SupabaseBranchRow[];
+      students?: SupabaseStudentRow[];
+    }) => {
+      runWithSystemActor(() => {
+        if (params.centers || params.branches) {
+          const mergedMeta = mergeRemoteCentersAndBranches({
+            localCenters: defaultStorageAdapter.getCollection('centers'),
+            localBranches: defaultStorageAdapter.getCollection('branches'),
+            remoteCenters: params.centers || [],
+            remoteBranches: params.branches || [],
+            activeCenterId: params.centerId,
+          });
+          defaultStorageAdapter.setCollection('centers', mergedMeta.centers);
+          defaultStorageAdapter.setCollection('branches', mergedMeta.branches);
+        }
+        if (params.students) {
+          const mergedStudents = mergeRemoteStudentsIntoLocal(
+            defaultStorageAdapter.getCollection('students'),
+            params.students,
+            params.centerId
+          );
+          defaultStorageAdapter.setCollection('students', mergedStudents);
+        }
+      });
+    },
+    []
+  );
+
+  const syncCloudStudentsNow = useCallback(async () => {
+    if (!isSupabaseBrowserConfigured()) {
+      return { ok: false, error: 'إعدادات Supabase غير مضبوطة في المتصفح.' };
+    }
+    const token = await getSupabaseAccessToken();
+    if (!token) {
+      return { ok: false, error: 'لا توجد جلسة مصادقة سحابية نشطة.' };
+    }
+
+    setCloudSession((prev) => ({ ...prev, syncing: true }));
+    try {
+      const [centersRes, studentsRes] = await Promise.all([
+        fetch('/api/cloud/centers', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        fetch('/api/cloud/students', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      ]);
+
+      const centersJson = (await centersRes.json()) as {
+        ok?: boolean;
+        centerId?: string;
+        defaultBranchId?: string;
+        centers?: SupabaseCenterRow[];
+        branches?: SupabaseBranchRow[];
+        error?: string;
+      };
+      const studentsJson = (await studentsRes.json()) as {
+        ok?: boolean;
+        centerId?: string;
+        defaultBranchId?: string;
+        students?: SupabaseStudentRow[];
+        error?: string;
+      };
+
+      if (!centersRes.ok || !centersJson.ok || !studentsRes.ok || !studentsJson.ok) {
+        const msg = studentsJson.error || centersJson.error || 'تعذر مزامنة الطلاب من Supabase.';
+        return { ok: false, error: msg };
+      }
+
+      const targetCenterId = studentsJson.centerId || centersJson.centerId;
+      if (!targetCenterId) {
+        return { ok: false, error: 'لم يتم تحديد معرّف السنتر السحابي.' };
+      }
+
+      applyCloudCenterAndStudents({
+        centerId: targetCenterId,
+        centers: centersJson.centers || [],
+        branches: centersJson.branches || [],
+        students: studentsJson.students || [],
+      });
+
+      const nowIso = new Date().toISOString();
+      setCloudSession((prev) => ({
+        ...prev,
+        connected: true,
+        needsClaim: false,
+        centerId: targetCenterId,
+        branchId:
+          studentsJson.defaultBranchId ||
+          centersJson.defaultBranchId ||
+          defaultBranchIdForCenter(targetCenterId),
+        syncing: false,
+        lastSyncedAt: nowIso,
+      }));
+      return {
+        ok: true,
+        count: (studentsJson.students || []).length,
+      };
+    } catch {
+      return { ok: false, error: 'تعذر الاتصال بخادم المزامنة السحابية.' };
+    } finally {
+      setCloudSession((prev) => ({ ...prev, syncing: false }));
+    }
+  }, [applyCloudCenterAndStudents]);
+
+  const hydrateCloudSessionFromBrowser = useCallback(async () => {
+    if (!isSupabaseBrowserConfigured()) return;
+    const summary = await getSupabaseSessionSummary();
+    if (!summary) return;
+
+    try {
+      const meRes = await fetch('/api/cloud/me', {
+        headers: { Authorization: `Bearer ${summary.accessToken}` },
+      });
+      if (meRes.status === 403) {
+        setCloudSession((prev) => ({
+          ...prev,
+          configured: true,
+          connected: false,
+          needsClaim: true,
+          email: summary.email,
+        }));
+        return;
+      }
+      if (!meRes.ok) return;
+
+      const meJson = (await meRes.json()) as {
+        ok?: boolean;
+        user?: { centerId: string; branchId: string; email: string };
+        center?: SupabaseCenterRow | null;
+        branches?: SupabaseBranchRow[];
+      };
+      if (!meJson.ok || !meJson.user) return;
+
+      applyCloudCenterAndStudents({
+        centerId: meJson.user.centerId,
+        centers: meJson.center ? [meJson.center] : [],
+        branches: meJson.branches || [],
+      });
+      setCloudSession((prev) => ({
+        ...prev,
+        configured: true,
+        connected: true,
+        needsClaim: false,
+        email: meJson.user!.email || summary.email,
+        centerId: meJson.user!.centerId,
+        branchId: meJson.user!.branchId,
+      }));
+      await syncCloudStudentsNow();
+    } catch {
+      // Offline or unreachable server — LocalStorageAdapter remains operational
+    }
+  }, [applyCloudCenterAndStudents, syncCloudStudentsNow]);
+
+  useEffect(() => {
+    if (!authSession || studentAuthSession) return;
+    void hydrateCloudSessionFromBrowser();
+  }, [authSession?.userId, studentAuthSession, hydrateCloudSessionFromBrowser]);
+
+  useEffect(() => {
+    if (!cloudSession.connected || !cloudSession.centerId) {
+      setCloudSession((prev) =>
+        prev.realtimeConnected ? { ...prev, realtimeConnected: false } : prev
+      );
+      return;
+    }
+
+    const activeCloudCenterId = cloudSession.centerId;
+    const unsubscribe = subscribeToCenterStudentsRealtime(
+      activeCloudCenterId,
+      (evt) => {
+        runWithSystemActor(() => {
+          const currentStudents = defaultStorageAdapter.getCollection('students');
+          const nextStudents = applyRealtimeStudentEvent(
+            currentStudents,
+            evt.eventType,
+            evt.newRow,
+            evt.oldRow
+          );
+          defaultStorageAdapter.setCollection('students', nextStudents);
+        });
+        setCloudSession((prev) => ({
+          ...prev,
+          lastSyncedAt: new Date().toISOString(),
+        }));
+      },
+      (status) => {
+        setCloudSession((prev) => ({
+          ...prev,
+          realtimeConnected: status === 'SUBSCRIBED',
+        }));
+      }
+    );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [cloudSession.connected, cloudSession.centerId]);
+
+  const signInCloudAccount = useCallback(
+    async (email: string, password: string) => {
+      const authRes = await signInSupabaseEmailPassword(email, password);
+      if (!authRes.ok || !authRes.accessToken) {
+        showToast(authRes.error || 'فشل تسجيل الدخول السحابي.', 'error');
+        return { ok: false, error: authRes.error };
+      }
+
+      try {
+        const meRes = await fetch('/api/cloud/me', {
+          headers: { Authorization: `Bearer ${authRes.accessToken}` },
+        });
+        if (meRes.status === 403) {
+          setCloudSession((prev) => ({
+            ...prev,
+            configured: true,
+            connected: false,
+            needsClaim: true,
+            email: authRes.email || email.trim().toLowerCase(),
+          }));
+          showToast('تم التحقق من الحساب — اضغط «ربط وإنشاء السنتر السحابي» لإكمال التهيئة.', 'info');
+          return {
+            ok: false,
+            needsClaim: true,
+            error: 'الحساب مسجل في Supabase Auth ولم يُربط بسنتر بعد.',
+          };
+        }
+
+        const meJson = (await meRes.json()) as {
+          ok?: boolean;
+          error?: string;
+          user?: { centerId: string; branchId: string; email: string };
+          center?: SupabaseCenterRow | null;
+          branches?: SupabaseBranchRow[];
+        };
+        if (!meRes.ok || !meJson.ok || !meJson.user) {
+          const errMsg = meJson.error || 'تعذر ربط جلسة السنتر السحابية.';
+          showToast(errMsg, 'error');
+          return { ok: false, error: errMsg };
+        }
+
+        applyCloudCenterAndStudents({
+          centerId: meJson.user.centerId,
+          centers: meJson.center ? [meJson.center] : [],
+          branches: meJson.branches || [],
+        });
+        setCloudSession((prev) => ({
+          ...prev,
+          configured: true,
+          connected: true,
+          needsClaim: false,
+          email: meJson.user!.email || authRes.email || email,
+          centerId: meJson.user!.centerId,
+          branchId: meJson.user!.branchId,
+        }));
+        await syncCloudStudentsNow();
+        showToast('تم الاتصال بحساب Supabase ومزامنة الطلاب والفرع الرئيسي بنجاح');
+        return { ok: true };
+      } catch {
+        const errMsg = 'تعذر الاتصال بخادم التطبيق أثناء ربط الجلسة السحابية.';
+        showToast(errMsg, 'error');
+        return { ok: false, error: errMsg };
+      }
+    },
+    [applyCloudCenterAndStudents, showToast, syncCloudStudentsNow]
+  );
+
+  const registerAndClaimCloudCenter = useCallback(
+    async (email: string, password: string, ownerName?: string) => {
+      if (!email.trim() || password.length < 6) {
+        const msg = 'أدخل بريداً إلكترونياً صالحاً وكلمة مرور لا تقل عن 6 أحرف.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+
+      let accessToken = await getSupabaseAccessToken();
+      let resolvedEmail = email.trim().toLowerCase();
+
+      if (!accessToken) {
+        const signUpRes = await signUpSupabaseEmailPassword(
+          resolvedEmail,
+          password,
+          ownerName || authSession?.name
+        );
+        if (!signUpRes.ok) {
+          // If already registered in Supabase Auth, attempt sign-in seamlessly
+          const loginTry = await signInSupabaseEmailPassword(resolvedEmail, password);
+          if (!loginTry.ok || !loginTry.accessToken) {
+            const errMsg = signUpRes.error || loginTry.error || 'تعذر تسجيل الحساب السحابي.';
+            showToast(errMsg, 'error');
+            return { ok: false, error: errMsg };
+          }
+          accessToken = loginTry.accessToken;
+          resolvedEmail = loginTry.email || resolvedEmail;
+        } else if (signUpRes.confirmationRequired || !signUpRes.accessToken) {
+          const msg =
+            'تم إنشاء الحساب على Supabase Auth، يرجى تأكيد البريد الإلكتروني أولاً ثم تسجيل الدخول.';
+          showToast(msg, 'info');
+          return { ok: false, error: msg };
+        } else {
+          accessToken = signUpRes.accessToken;
+          resolvedEmail = signUpRes.email || resolvedEmail;
+        }
+      }
+
+      const activeCenterId = currentActor?.centerId || authSession?.centerId || DEFAULT_CENTER_ID;
+      const localCenter = defaultStorageAdapter
+        .getCollection('centers')
+        .find((c) => c.id === activeCenterId);
+
+      try {
+        const claimRes = await fetch('/api/cloud/claim-center', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: JSON.stringify({
+            centerId: activeCenterId,
+            centerName: localCenter?.name || 'سنتر EDUFLOW',
+            governorate: localCenter?.governorate || 'القاهرة',
+            city: localCenter?.city || 'مدينة نصر',
+            address: localCenter?.address || '',
+            phone: localCenter?.phone || '',
+            stages: localCenter?.stages || stages,
+            ownerName: ownerName || authSession?.name || 'مالك السنتر',
+          }),
+        });
+        const claimJson = (await claimRes.json()) as {
+          ok?: boolean;
+          error?: string;
+          center?: SupabaseCenterRow | null;
+          branch?: SupabaseBranchRow | null;
+          branches?: SupabaseBranchRow[];
+          user?: { center_id: string; branch_id: string; email: string };
+        };
+
+        if (!claimRes.ok || !claimJson.ok || !claimJson.user) {
+          const errMsg = claimJson.error || 'تعذر ربط السنتر بالحساب السحابي.';
+          showToast(errMsg, 'error');
+          return { ok: false, error: errMsg };
+        }
+
+        const linkedCenterId = claimJson.user.center_id;
+        const linkedBranchId =
+          claimJson.branch?.id ||
+          claimJson.user.branch_id ||
+          defaultBranchIdForCenter(linkedCenterId);
+
+        applyCloudCenterAndStudents({
+          centerId: linkedCenterId,
+          centers: claimJson.center ? [claimJson.center] : [],
+          branches: claimJson.branches || (claimJson.branch ? [claimJson.branch] : []),
+        });
+
+        setCloudSession((prev) => ({
+          ...prev,
+          configured: true,
+          connected: true,
+          needsClaim: false,
+          email: claimJson.user!.email || resolvedEmail,
+          centerId: linkedCenterId,
+          branchId: linkedBranchId,
+        }));
+
+        await syncCloudStudentsNow();
+        showToast('تم تفعيل الحساب السحابي وربط السنتر والفرع الرئيسي بنجاح');
+        return { ok: true };
+      } catch {
+        const errMsg = 'تعذر الاتصال بخادم التطبيق لإكمال ربط السنتر السحابي.';
+        showToast(errMsg, 'error');
+        return { ok: false, error: errMsg };
+      }
+    },
+    [authSession, currentActor?.centerId, stages, applyCloudCenterAndStudents, showToast, syncCloudStudentsNow]
+  );
+
+  const signOutCloudAccount = useCallback(async () => {
+    await signOutSupabase();
+    setCloudSession((prev) => ({
+      ...prev,
+      connected: false,
+      needsClaim: false,
+      email: null,
+      centerId: null,
+      branchId: null,
+      realtimeConnected: false,
+      syncing: false,
+      lastSyncedAt: null,
+    }));
+    showToast('تم فصل الجلسة السحابية والاعتماد على التخزين المحلي', 'info');
+  }, [showToast]);
+
+  const runPilotMigration = useCallback(async () => {
+    try {
+      assertCan(currentActor, 'manage_backup', 'backup');
+    } catch (err) {
+      const msg = err instanceof PermissionError ? err.message : 'ليس لديك صلاحية تنفيذ الترحيل التجريبي.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+
+    if (!isSupabaseBrowserConfigured()) {
+      const msg = 'يرجى ضبط متغيرات بيئة Supabase العامة أولاً.';
+      showToast(msg, 'info');
+      return { ok: false, error: msg };
+    }
+
+    const token = await getSupabaseAccessToken();
+    if (!token || !cloudSession.connected) {
+      const msg = 'يرجى تسجيل الدخول أو ربط حساب Supabase السحابي أولاً قبل تشغيل الترحيل التجريبي.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+
+    const payload = defaultStorageAdapter.exportBackup();
+    const targetCenterId = cloudSession.centerId || currentActor?.centerId || payload.centerId || DEFAULT_CENTER_ID;
+    const pilotCheck = buildPilotMigrationPayload(payload.collections, targetCenterId);
+
+    setCloudSession((prev) => ({ ...prev, syncing: true }));
+    try {
+      const res = await fetch('/api/cloud/pilot-migrate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          centerId: targetCenterId,
+          collections: payload.collections,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        verified?: boolean;
+        error?: string;
+        centerId?: string;
+        defaultBranchId?: string;
+        expectedCounts?: Record<string, number>;
+        remoteCounts?: Record<string, number>;
+        center?: SupabaseCenterRow | null;
+        branches?: SupabaseBranchRow[];
+        students?: SupabaseStudentRow[];
+      };
+
+      if (!res.ok || !json.ok) {
+        const errMsg = json.error || 'تعذر تنفيذ الترحيل التجريبي (Pilot Migration).';
+        showToast(errMsg, 'error');
+        return { ok: false, error: errMsg };
+      }
+
+      applyCloudCenterAndStudents({
+        centerId: targetCenterId,
+        centers: json.center ? [json.center] : [],
+        branches: json.branches || [],
+        students: json.students || [],
+      });
+
+      setCloudSession((prev) => ({
+        ...prev,
+        branchId: json.defaultBranchId || pilotCheck.defaultBranchId,
+        lastSyncedAt: new Date().toISOString(),
+        syncing: false,
+      }));
+
+      appendActivityLog({
+        action: 'data.pilot_migrate',
+        resource: 'students',
+        resourceId: targetCenterId,
+        summary: `تنفيذ الترحيل التجريبي للسنتر والفرع الرئيسي والطلاب (${json.remoteCounts?.students ?? 0} طالب، بدون تكرار)`,
+        after: json.remoteCounts,
+      });
+
+      showToast(
+        `اكتمل الترحيل التجريبي بنجاح (${json.remoteCounts?.students ?? 0} طالب في ${json.remoteCounts?.branches ?? 1} فرع)`
+      );
+
+      return {
+        ok: true,
+        verified: json.verified,
+        centerId: targetCenterId,
+        defaultBranchId: json.defaultBranchId || pilotCheck.defaultBranchId,
+        expectedCounts: json.expectedCounts,
+        remoteCounts: json.remoteCounts,
+      };
+    } catch {
+      const msg = 'تعذر الاتصال بخادم الترحيل التجريبي.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    } finally {
+      setCloudSession((prev) => ({ ...prev, syncing: false }));
+    }
+  }, [
+    currentActor,
+    cloudSession.connected,
+    cloudSession.centerId,
+    applyCloudCenterAndStudents,
+    appendActivityLog,
+    showToast,
+  ]);
+
   const verifyLocalMigrationData = useCallback(() => {
     const payload = defaultStorageAdapter.exportBackup();
     const targetCenterId = currentActor?.centerId || payload.centerId || DEFAULT_CENTER_ID;
@@ -1800,7 +2382,75 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [currentActor, appendActivityLog, showToast]);
 
-  // Student CRUD via repositories
+  const persistStudentToCloud = useCallback(
+    async (mode: 'create' | 'update', studentSnapshot: Student, rollbackFn: () => void) => {
+      if (!cloudSession.connected || !cloudSession.centerId) return;
+      const token = await getSupabaseAccessToken();
+      if (!token) return;
+
+      try {
+        const endpoint =
+          mode === 'create'
+            ? '/api/cloud/students'
+            : `/api/cloud/students/${encodeURIComponent(studentSnapshot.id)}`;
+        const res = await fetch(endpoint, {
+          method: mode === 'create' ? 'POST' : 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(
+            mode === 'create'
+              ? {
+                  ...studentSnapshot,
+                  centerId: cloudSession.centerId,
+                  branchId:
+                    studentSnapshot.branchId ||
+                    cloudSession.branchId ||
+                    defaultBranchIdForCenter(cloudSession.centerId),
+                }
+              : {
+                  name: studentSnapshot.name,
+                  fullName: studentSnapshot.fullName,
+                  stage: studentSnapshot.stage,
+                  phone: studentSnapshot.phone || '',
+                  parentName: studentSnapshot.parentName,
+                  parentPhone: studentSnapshot.parentPhone,
+                  monthlyFee: studentSnapshot.monthlyFee,
+                  standingDiscount: studentSnapshot.standingDiscount ?? 0,
+                  monthlyFeeOverride: studentSnapshot.monthlyFeeOverride ?? null,
+                  status: studentSnapshot.status,
+                  qrToken: studentSnapshot.qrToken ?? null,
+                  qrGeneratedAt: studentSnapshot.qrGeneratedAt ?? null,
+                  notes: studentSnapshot.notes,
+                }
+          ),
+        });
+        const json = (await res.json()) as {
+          ok?: boolean;
+          student?: SupabaseStudentRow;
+          error?: string;
+        };
+        if (!res.ok || !json.ok || !json.student) {
+          runWithSystemActor(rollbackFn);
+          showToast(json.error || 'رفض الخادم السحابي التعديل وتم التراجع محلياً.', 'error');
+          return;
+        }
+        runWithSystemActor(() => {
+          const current = defaultStorageAdapter.getCollection('students');
+          const reconciled = applyRealtimeStudentEvent(current, 'UPDATE', json.student!, null);
+          defaultStorageAdapter.setCollection('students', reconciled);
+        });
+        setCloudSession((prev) => ({ ...prev, lastSyncedAt: new Date().toISOString() }));
+      } catch {
+        runWithSystemActor(rollbackFn);
+        showToast('تعذر حفظ تعديل الطالب على Supabase وتمت استعادة الحالة السابقة.', 'error');
+      }
+    },
+    [cloudSession.connected, cloudSession.centerId, cloudSession.branchId, showToast]
+  );
+
+  // Student CRUD via repositories (plus Cloud Repository sync when connected)
   const openAddStudent = useCallback(() => {
     setEditingStudent(null);
     setStudentDrawerOpen(true);
@@ -1834,13 +2484,27 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
             before: before ? { name: before.name, groupIds: before.groupIds } : undefined,
             after: { name: data.name, groupIds: data.groupIds },
           });
+          if (updated) {
+            void persistStudentToCloud('update', updated, () => {
+              if (before) repositories.students.update(existingId, before);
+            });
+          }
           showToast('تم حفظ تعديلات بيانات الطالب بنجاح');
           return updated!;
         }
 
+        const activeCenterId =
+          (cloudSession.connected && cloudSession.centerId) ||
+          currentActor?.centerId ||
+          authSession?.centerId ||
+          DEFAULT_CENTER_ID;
+
         const created = repositories.students.create({
           ...data,
-          centerId: authSession?.centerId || DEFAULT_CENTER_ID,
+          centerId: activeCenterId,
+          branchId:
+            (cloudSession.connected && cloudSession.branchId) ||
+            defaultBranchIdForCenter(activeCenterId),
           code: '',
           fullName: data.name,
           parent: { name: data.parentName, phone: data.parentPhone },
@@ -1859,17 +2523,30 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
           summary: `إضافة طالب جديد "${created.name}" (${created.code})`,
           after: { id: created.id, code: created.code, name: created.name },
         });
+        void persistStudentToCloud('create', created, () => {
+          repositories.students.remove(created.id);
+        });
         showToast(`تمت إضافة الطالب "${created.name}" (${created.code}) بنجاح`);
         return created;
       }),
-    [authSession?.centerId, appendActivityLog, runPermitted, showToast]
+    [
+      authSession?.centerId,
+      currentActor?.centerId,
+      cloudSession.connected,
+      cloudSession.centerId,
+      cloudSession.branchId,
+      appendActivityLog,
+      persistStudentToCloud,
+      runPermitted,
+      showToast,
+    ]
   );
 
   const deactivateStudent = useCallback(
     (studentId: string) =>
       runPermitted(() => {
         const before = repositories.students.get(studentId);
-        repositories.students.update(studentId, { status: 'inactive' });
+        const updated = repositories.students.update(studentId, { status: 'inactive' });
         appendActivityLog({
           action: 'student.deactivate',
           resource: 'students',
@@ -1878,9 +2555,14 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
           before: { status: before?.status },
           after: { status: 'inactive' },
         });
+        if (updated) {
+          void persistStudentToCloud('update', updated, () => {
+            if (before) repositories.students.update(studentId, { status: before.status });
+          });
+        }
         showToast('تم إيقاف قيد الطالب بنجاح', 'info');
       }),
-    [appendActivityLog, runPermitted, showToast]
+    [appendActivityLog, persistStudentToCloud, runPermitted, showToast]
   );
 
   const bulkMoveStudentsToGroup = useCallback(
@@ -1907,7 +2589,13 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
     (studentIds: string[]) =>
       runPermitted(() => {
         studentIds.forEach((sid) => {
-          repositories.students.update(sid, { status: 'inactive' });
+          const before = repositories.students.get(sid);
+          const updated = repositories.students.update(sid, { status: 'inactive' });
+          if (updated) {
+            void persistStudentToCloud('update', updated, () => {
+              if (before) repositories.students.update(sid, { status: before.status });
+            });
+          }
         });
         appendActivityLog({
           action: 'student.bulk_deactivate',
@@ -1917,7 +2605,7 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
         });
         showToast(`تم إيقاف ${studentIds.length} طلاب`, 'info');
       }),
-    [appendActivityLog, runPermitted, showToast]
+    [appendActivityLog, persistStudentToCloud, runPermitted, showToast]
   );
 
   const addStudentNote = useCallback(
@@ -1932,10 +2620,16 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
           author: `${actorName} (${currentRole})`,
           text,
         };
-        repositories.students.update(studentId, { notes: [note, ...st.notes] });
+        const prevNotes = [...st.notes];
+        const updated = repositories.students.update(studentId, { notes: [note, ...st.notes] });
+        if (updated) {
+          void persistStudentToCloud('update', updated, () => {
+            repositories.students.update(studentId, { notes: prevNotes });
+          });
+        }
         showToast('تمت إضافة الملاحظة إلى سجل الطالب');
       }),
-    [authSession?.name, currentRole, runPermitted, showToast]
+    [authSession?.name, currentRole, persistStudentToCloud, runPermitted, showToast]
   );
 
   const regenerateStudentQrCode = useCallback<EduflowContextValue['regenerateStudentQrCode']>(
@@ -1968,10 +2662,18 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
           before: { qrToken: st.qrToken || null },
           after: { qrToken: token, qrGeneratedAt: nowIso },
         });
+        if (updated) {
+          void persistStudentToCloud('update', updated, () => {
+            repositories.students.update(studentId, {
+              qrToken: st.qrToken,
+              qrGeneratedAt: st.qrGeneratedAt,
+            });
+          });
+        }
         showToast(`تم توليد رمز QR فريد جديد للطالب «${st.name}»`);
         return updated || null;
       }, null),
-    [currentActor, appendActivityLog, runPermitted, showToast]
+    [currentActor, appendActivityLog, persistStudentToCloud, runPermitted, showToast]
   );
 
   // Payments via repositories
@@ -5279,6 +5981,12 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
         resetDemoData,
         verifyLocalMigrationData,
         runCloudLocalMigration,
+        cloudSession,
+        signInCloudAccount,
+        registerAndClaimCloudCenter,
+        signOutCloudAccount,
+        syncCloudStudentsNow,
+        runPilotMigration,
         selectedStudentId,
         setSelectedStudentId,
         selectedTeacherId,

@@ -46,6 +46,7 @@ export const StudentFormDrawer: React.FC = () => {
     groups,
     centerSettings,
     saveStudent,
+    addStudentNote,
     deactivateStudent,
     setSelectedStudentId,
     navigate,
@@ -182,12 +183,7 @@ export const StudentFormDrawer: React.FC = () => {
         editingStudent?.id
       );
       if (noteText.trim() && saved) {
-        saved.notes.unshift({
-          id: `n-${Date.now()}`,
-          date: formatDateDDMMYYYY(new Date()),
-          author: 'إدارة السنتر',
-          text: noteText.trim(),
-        });
+        addStudentNote(saved.id, noteText.trim());
       }
       setSaving(false);
       closeStudentDrawer();

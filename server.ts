@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createCloudRouter } from './src/server/supabaseRoutes.ts';
+import { createCloudOnboardingRouter } from './src/server/supabaseOnboarding.ts';
 import { checkSupabaseConnectionHealth } from './src/server/supabaseHealth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -53,6 +54,7 @@ export function createEduflowApp() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
+  app.use('/api/cloud', createCloudOnboardingRouter());
   app.use('/api/cloud', createCloudRouter());
 
   app.get('/api/health', async (_req, res) => {

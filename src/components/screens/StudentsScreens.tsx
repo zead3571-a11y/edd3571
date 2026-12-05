@@ -91,6 +91,8 @@ export const StudentsListScreen: React.FC = () => {
     openLockedFeatureModal,
     setSelectedStudentId,
     logExcelExport,
+    cloudSession,
+    syncCloudStudentsNow,
     showToast,
     navigate,
   } = useEduflow();
@@ -209,6 +211,23 @@ export const StudentsListScreen: React.FC = () => {
           >
             لوحة الشرف والنقاط
           </Button>
+          {cloudSession.connected && (
+            <Button
+              variant="secondary"
+              disabled={cloudSession.syncing}
+              icon={<RefreshCw className={`w-4 h-4 text-[#0F766E] ${cloudSession.syncing ? 'animate-spin' : ''}`} />}
+              onClick={async () => {
+                const res = await syncCloudStudentsNow();
+                if (res.ok) {
+                  showToast(`تم تحديث بيانات الطلاب من Supabase (${res.count ?? 0} طالب)`);
+                } else if (res.error) {
+                  showToast(res.error, 'error');
+                }
+              }}
+            >
+              تحديث سحابي
+            </Button>
+          )}
         </div>
 
         <ListStateSwitcher mode={listStateMode} onChange={setListStateMode} />
