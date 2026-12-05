@@ -8,6 +8,7 @@ import type { EduflowBackupPayload } from '../data/storageAdapter.ts';
 import {
   createUserScopedSupabaseClient,
   extractBearerToken,
+  getServerJwksUrl,
   isServerSupabaseConfigured,
 } from './supabaseClient.ts';
 
@@ -35,7 +36,8 @@ export async function requireSupabaseJwt(
   if (!isServerSupabaseConfigured()) {
     return res.status(503).json({
       ok: false,
-      error: 'ربط Supabase غير مُفعّل بعد في متغيرات بيئة الخادم (SUPABASE_URL / SUPABASE_ANON_KEY).',
+      error:
+        'ربط Supabase غير مُفعّل بعد في متغيرات بيئة الخادم (SUPABASE_URL / SUPABASE_PUBLISHABLE_KEY).',
     });
   }
 
@@ -85,12 +87,27 @@ export async function requireSupabaseJwt(
 export function createCloudRouter() {
   const router = express.Router();
 
-  router.get('/status', (_req, res) => {
+  router.get('/status', async (_req, res) => {
     const configured = isServerSupabaseConfigured();
+    const jwksConfigured = Boolean(getServerJwksUrl());
+    let schemaReady = false;
+
+    if (configured) {
+      try {
+        const publicClient = createUserScopedSupabaseClient();
+        const { error } = await publicClient.from('centers').select('id').limit(1);
+        schemaReady = !error;
+      } catch {
+        schemaReady = false;
+      }
+    }
+
     res.json({
       ok: true,
       configured,
-      mode: configured ? 'supabase_rls' : 'local_storage_fallback',
+      jwksConfigured,
+      schemaReady,
+      mode: configured && schemaReady ? 'supabase_rls' : 'local_storage_fallback',
       architecture: 'vite-express-supabase',
       branchModel: 'single_default_branch',
     });

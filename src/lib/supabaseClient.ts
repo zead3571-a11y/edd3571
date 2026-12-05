@@ -5,7 +5,7 @@ let cachedBrowserClient: SupabaseClient | null = null;
 function readBrowserEnv(): { url: string; anonKey: string } {
   const metaEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
   const url = (metaEnv.VITE_SUPABASE_URL || '').trim();
-  const anonKey = (metaEnv.VITE_SUPABASE_ANON_KEY || '').trim();
+  const anonKey = (metaEnv.VITE_SUPABASE_PUBLISHABLE_KEY || metaEnv.VITE_SUPABASE_ANON_KEY || '').trim();
   return { url, anonKey };
 }
 

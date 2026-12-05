@@ -272,27 +272,38 @@ test('Security Audit: SQL migrations enforce RLS, center_id isolation, default b
   assert.match(seedSql, /سنتر حامد البيلي/);
   assert.equal(seedSql.includes('123456'), false);
 
-  // 7. Zero service_role keys or exposure in browser, server user-scoped routes, or .env.example
+  // 7. Zero service_role/secret keys in browser, server user-scoped routes, or hardcoded in .env.example
   for (const fileContent of [browserClient, serverClient, serverRoutes]) {
     assert.equal(/SUPABASE_SERVICE_ROLE/i.test(fileContent), false);
     assert.equal(/VITE_SUPABASE_SERVICE/i.test(fileContent), false);
+    assert.equal(/SUPABASE_SECRET_KEY/i.test(fileContent), false);
+    assert.equal(/VITE_SUPABASE_SECRET/i.test(fileContent), false);
   }
   assert.equal(/(SUPABASE|VITE_SUPABASE)_SERVICE_ROLE\s*=/i.test(envExample), false);
+  assert.equal(/VITE_SUPABASE_SECRET/i.test(envExample), false);
+  assert.equal(/sb_secret_/i.test(envExample), false);
 });
 
 test('Security Audit: Express /api/cloud routes fail closed (503/401) and never expose secrets or bypass RLS', async () => {
   process.env.EDUFLOW_SKIP_SERVER_LISTEN = '1';
+  const { createEduflowApp } = await import('../../server.ts');
+
   const prevUrl = process.env.SUPABASE_URL;
   const prevAnon = process.env.SUPABASE_ANON_KEY;
+  const prevPub = process.env.SUPABASE_PUBLISHABLE_KEY;
+  const prevJwks = process.env.SUPABASE_JWKS_URL;
   const prevViteUrl = process.env.VITE_SUPABASE_URL;
   const prevViteAnon = process.env.VITE_SUPABASE_ANON_KEY;
+  const prevVitePub = process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
 
   delete process.env.SUPABASE_URL;
   delete process.env.SUPABASE_ANON_KEY;
+  delete process.env.SUPABASE_PUBLISHABLE_KEY;
+  delete process.env.SUPABASE_JWKS_URL;
   delete process.env.VITE_SUPABASE_URL;
   delete process.env.VITE_SUPABASE_ANON_KEY;
+  delete process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
 
-  const { createEduflowApp } = await import('../../server.ts');
   const app = createEduflowApp();
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -308,9 +319,11 @@ test('Security Audit: Express /api/cloud routes fail closed (503/401) and never 
     const statusJson = (await statusRes.json()) as Record<string, unknown>;
     assert.equal(statusJson.ok, true);
     assert.equal(statusJson.configured, false);
+    assert.equal(statusJson.schemaReady, false);
     assert.equal(statusJson.architecture, 'vite-express-supabase');
     assert.equal(statusJson.branchModel, 'single_default_branch');
     assert.equal('serviceRole' in statusJson, false);
+    assert.equal('secretKey' in statusJson, false);
     assert.equal('anonKey' in statusJson, false);
 
     // 2. Protected cloud routes must fail closed with 503 when Supabase is not configured
@@ -328,14 +341,15 @@ test('Security Audit: Express /api/cloud routes fail closed (503/401) and never 
       assert.equal(res.status, 503, `Expected 503 for ${method} ${endpoint} when unconfigured`);
     }
 
-    // 3. When Supabase URL + Anon Key are set, missing Bearer JWT must return 401
+    // 3. When Supabase URL + Publishable Key are set, missing Bearer JWT must return 401
     process.env.SUPABASE_URL = 'https://example-project.supabase.co';
-    process.env.SUPABASE_ANON_KEY = 'public-anon-key-placeholder';
+    process.env.SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_example_placeholder';
 
     const statusConfigured = await fetch(`${baseUrl}/api/cloud/status`);
     const statusConfiguredJson = (await statusConfigured.json()) as Record<string, unknown>;
     assert.equal(statusConfiguredJson.configured, true);
-    assert.equal(statusConfiguredJson.mode, 'supabase_rls');
+    assert.equal(statusConfiguredJson.jwksConfigured, true);
+    assert.equal(statusConfiguredJson.schemaReady, false);
 
     for (const [method, endpoint] of [
       ['GET', '/api/cloud/me'],
@@ -356,9 +370,15 @@ test('Security Audit: Express /api/cloud routes fail closed (503/401) and never 
     else delete process.env.SUPABASE_URL;
     if (prevAnon !== undefined) process.env.SUPABASE_ANON_KEY = prevAnon;
     else delete process.env.SUPABASE_ANON_KEY;
+    if (prevPub !== undefined) process.env.SUPABASE_PUBLISHABLE_KEY = prevPub;
+    else delete process.env.SUPABASE_PUBLISHABLE_KEY;
+    if (prevJwks !== undefined) process.env.SUPABASE_JWKS_URL = prevJwks;
+    else delete process.env.SUPABASE_JWKS_URL;
     if (prevViteUrl !== undefined) process.env.VITE_SUPABASE_URL = prevViteUrl;
     else delete process.env.VITE_SUPABASE_URL;
     if (prevViteAnon !== undefined) process.env.VITE_SUPABASE_ANON_KEY = prevViteAnon;
     else delete process.env.VITE_SUPABASE_ANON_KEY;
+    if (prevVitePub !== undefined) process.env.VITE_SUPABASE_PUBLISHABLE_KEY = prevVitePub;
+    else delete process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
   }
 });

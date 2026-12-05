@@ -1742,7 +1742,7 @@ export const EduflowProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     if (!isSupabaseBrowserConfigured()) {
       const msg =
-        'يرجى ضبط متغيرات Supabase (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) وتطبيق ملفات SQL في supabase/migrations أولاً.';
+        'يرجى ضبط متغيرات Supabase (VITE_SUPABASE_URL / VITE_SUPABASE_PUBLISHABLE_KEY) وتطبيق ملفات SQL في supabase/migrations أولاً.';
       showToast(msg, 'info');
       return { ok: false, error: msg };
     }
