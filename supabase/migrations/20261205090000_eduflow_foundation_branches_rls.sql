@@ -1,9 +1,13 @@
--- EDUFLOW Phase 1 Foundation Migration (Supabase PostgreSQL + RLS + Branches)
--- Architectural Decisions:
--- 1. Multi-tenant isolation is strictly anchored on `center_id` (NEVER replaced by `branch_id`).
+-- EDUFLOW Phase 1 Foundation Migration (Supabase PostgreSQL + Branches + Hardened RLS)
+-- Timestamped for Supabase CLI (`supabase db push --remote`).
+-- Contains ONLY schema, triggers, security functions, and RLS policies (NO demo seed data).
+-- Architectural & Security Guarantees:
+-- 1. Multi-tenant isolation anchored on `center_id` across all tenant tables (never substituted by `branch_id`).
 -- 2. Every center automatically receives a default branch (`الفرع الرئيسي`) via AFTER INSERT trigger.
--- 3. Every branch-scoped table includes `branch_id` and resolves to the center's default branch on insert if omitted.
--- 4. Row-Level Security (RLS) is enabled across all tenant tables and strictly enforces role + center boundaries.
+-- 3. Every branch-scoped record resolves & verifies `branch_id` belongs to the exact same `center_id`.
+-- 4. Users cannot transfer between centers (`center_id`) or escalate to `مدير المنصة` without super-admin authority.
+-- 5. All SECURITY DEFINER functions pin `SET search_path = pg_catalog, public`.
+-- 6. `activity_log` is strictly append-only; `payments` is INSERT-only for `ريسبشن`.
 
 BEGIN;
 
@@ -51,7 +55,7 @@ CREATE OR REPLACE FUNCTION public.auto_create_default_branch()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   INSERT INTO public.branches (id, center_id, name, is_default, status, address, phone)
@@ -69,18 +73,60 @@ BEGIN
 END;
 $$;
 
+REVOKE ALL ON FUNCTION public.auto_create_default_branch() FROM PUBLIC;
+
 DROP TRIGGER IF EXISTS trg_centers_auto_default_branch ON public.centers;
 CREATE TRIGGER trg_centers_auto_default_branch
   AFTER INSERT ON public.centers
   FOR EACH ROW
   EXECUTE FUNCTION public.auto_create_default_branch();
 
+CREATE OR REPLACE FUNCTION public.protect_default_branch_integrity()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF OLD.is_default AND EXISTS (SELECT 1 FROM public.centers c WHERE c.id = OLD.center_id) THEN
+      RAISE EXCEPTION 'Cannot delete active default branch % for center %', OLD.id, OLD.center_id;
+    END IF;
+    RETURN OLD;
+  END IF;
+
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.center_id IS DISTINCT FROM OLD.center_id THEN
+      RAISE EXCEPTION 'Cannot move branch % across centers', OLD.id;
+    END IF;
+    IF OLD.is_default AND NOT NEW.is_default THEN
+      IF NOT EXISTS (
+        SELECT 1 FROM public.branches b
+        WHERE b.center_id = OLD.center_id AND b.id <> OLD.id AND b.is_default = true
+      ) THEN
+        RAISE EXCEPTION 'Center % must retain at least one default branch', OLD.center_id;
+      END IF;
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.protect_default_branch_integrity() FROM PUBLIC;
+
+DROP TRIGGER IF EXISTS trg_branches_default_guard ON public.branches;
+CREATE TRIGGER trg_branches_default_guard
+  BEFORE UPDATE OR DELETE ON public.branches
+  FOR EACH ROW
+  EXECUTE FUNCTION public.protect_default_branch_integrity();
+
 CREATE OR REPLACE FUNCTION public.resolve_default_branch_id(p_center_id TEXT)
 RETURNS TEXT
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = pg_catalog, public
 AS $$
   SELECT id
   FROM public.branches
@@ -88,11 +134,13 @@ AS $$
   LIMIT 1;
 $$;
 
+REVOKE ALL ON FUNCTION public.resolve_default_branch_id(TEXT) FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION public.assign_default_branch_if_missing()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   IF NEW.branch_id IS NULL OR NEW.branch_id = '' THEN
@@ -101,7 +149,6 @@ BEGIN
   IF NEW.branch_id IS NULL THEN
     RAISE EXCEPTION 'Missing default branch for center_id=%', NEW.center_id;
   END IF;
-  -- Ensure branch belongs to the same center_id (center_id remains primary tenant boundary)
   IF NOT EXISTS (
     SELECT 1 FROM public.branches b
     WHERE b.id = NEW.branch_id AND b.center_id = NEW.center_id
@@ -111,6 +158,8 @@ BEGIN
   RETURN NEW;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION public.assign_default_branch_if_missing() FROM PUBLIC;
 
 -- ============================================================================
 -- 2. PLATFORM & CENTER SETTINGS + SAAS BILLING
@@ -151,6 +200,34 @@ CREATE TABLE IF NOT EXISTS public.center_settings (
   settings_json JSONB NOT NULL DEFAULT '{}'::jsonb,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE OR REPLACE FUNCTION public.validate_center_settings_branch()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+  IF NEW.default_branch_id IS NULL THEN
+    NEW.default_branch_id := public.resolve_default_branch_id(NEW.center_id);
+  END IF;
+  IF NEW.default_branch_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM public.branches b
+    WHERE b.id = NEW.default_branch_id AND b.center_id = NEW.center_id
+  ) THEN
+    RAISE EXCEPTION 'default_branch_id % does not belong to center %', NEW.default_branch_id, NEW.center_id;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.validate_center_settings_branch() FROM PUBLIC;
+
+DROP TRIGGER IF EXISTS trg_center_settings_branch_guard ON public.center_settings;
+CREATE TRIGGER trg_center_settings_branch_guard
+  BEFORE INSERT OR UPDATE ON public.center_settings
+  FOR EACH ROW
+  EXECUTE FUNCTION public.validate_center_settings_branch();
 
 CREATE TABLE IF NOT EXISTS public.saas_subscriptions (
   id TEXT PRIMARY KEY,
@@ -699,7 +776,7 @@ DO $$
 DECLARE
   tbl TEXT;
   branch_tables TEXT[] := ARRAY[
-    'rooms', 'teachers', 'guardians', 'student_guardians', 'students', 'groups',
+    'users', 'rooms', 'teachers', 'guardians', 'student_guardians', 'students', 'groups',
     'group_enrollments', 'sessions', 'attendance_records', 'discounts', 'invoices',
     'payments', 'expenses', 'settlements', 'cash_shifts', 'installment_plans',
     'assessments', 'lessons', 'online_exams', 'exam_attempts', 'assignments',
@@ -722,7 +799,7 @@ END;
 $$;
 
 -- ============================================================================
--- 8. AUTHENTICATION & RLS HELPER FUNCTIONS
+-- 8. AUTHENTICATION, MEMBERSHIP GUARD & RLS HELPER FUNCTIONS
 -- ============================================================================
 
 CREATE OR REPLACE FUNCTION public.eduflow_current_user()
@@ -730,7 +807,7 @@ RETURNS public.users
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = pg_catalog, public
 AS $$
   SELECT *
   FROM public.users
@@ -743,7 +820,7 @@ RETURNS TEXT
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = pg_catalog, public
 AS $$
   SELECT center_id FROM public.eduflow_current_user();
 $$;
@@ -753,7 +830,7 @@ RETURNS TEXT
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = pg_catalog, public
 AS $$
   SELECT role FROM public.eduflow_current_user();
 $$;
@@ -763,7 +840,7 @@ RETURNS BOOLEAN
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = pg_catalog, public
 AS $$
   SELECT COALESCE((SELECT role = 'مدير المنصة' FROM public.eduflow_current_user()), false);
 $$;
@@ -773,7 +850,7 @@ RETURNS BOOLEAN
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = pg_catalog, public
 AS $$
   SELECT COALESCE((SELECT role IN ('مالك', 'مدير') FROM public.eduflow_current_user()), false);
 $$;
@@ -783,7 +860,7 @@ RETURNS BOOLEAN
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = pg_catalog, public
 AS $$
   SELECT EXISTS (
     SELECT 1
@@ -800,7 +877,7 @@ RETURNS BOOLEAN
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = pg_catalog, public
 AS $$
   SELECT EXISTS (
     SELECT 1
@@ -811,6 +888,48 @@ AS $$
       AND (sg.guardian_user_id = u.id OR sg.guardian_id = u.guardian_id)
   );
 $$;
+
+GRANT EXECUTE ON FUNCTION
+  public.eduflow_current_user(),
+  public.eduflow_current_center_id(),
+  public.eduflow_current_role(),
+  public.eduflow_is_super_admin(),
+  public.eduflow_is_center_admin(),
+  public.eduflow_teacher_owns_group(TEXT),
+  public.eduflow_guardian_owns_student(TEXT)
+TO authenticated, anon;
+
+CREATE OR REPLACE FUNCTION public.prevent_unauthorized_membership_transfer()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+  IF auth.uid() IS NOT NULL AND NOT public.eduflow_is_super_admin() THEN
+    IF NEW.role = 'مدير المنصة' THEN
+      RAISE EXCEPTION 'Only super admin can assign platform super admin role';
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+      IF NEW.center_id IS DISTINCT FROM OLD.center_id THEN
+        RAISE EXCEPTION 'Unauthorized cross-center user transfer blocked';
+      END IF;
+      IF OLD.auth_uid IS NOT NULL AND NEW.auth_uid IS DISTINCT FROM OLD.auth_uid THEN
+        RAISE EXCEPTION 'Cannot reassign auth_uid without super admin privileges';
+      END IF;
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.prevent_unauthorized_membership_transfer() FROM PUBLIC;
+
+DROP TRIGGER IF EXISTS trg_users_membership_guard ON public.users;
+CREATE TRIGGER trg_users_membership_guard
+  BEFORE INSERT OR UPDATE ON public.users
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_unauthorized_membership_transfer();
 
 -- ============================================================================
 -- 9. ENABLE ROW LEVEL SECURITY (RLS) ON ALL TABLES
@@ -871,10 +990,12 @@ CREATE POLICY branches_select ON public.branches
 DROP POLICY IF EXISTS branches_manage ON public.branches;
 CREATE POLICY branches_manage ON public.branches
   FOR ALL USING (
-    center_id = public.eduflow_current_center_id() AND public.eduflow_is_center_admin()
+    public.eduflow_is_super_admin()
+    OR (center_id = public.eduflow_current_center_id() AND public.eduflow_is_center_admin())
   )
   WITH CHECK (
-    center_id = public.eduflow_current_center_id() AND public.eduflow_is_center_admin()
+    public.eduflow_is_super_admin()
+    OR (center_id = public.eduflow_current_center_id() AND public.eduflow_is_center_admin())
   );
 
 -- CENTER SETTINGS
@@ -887,10 +1008,12 @@ CREATE POLICY center_settings_select ON public.center_settings
 DROP POLICY IF EXISTS center_settings_manage ON public.center_settings;
 CREATE POLICY center_settings_manage ON public.center_settings
   FOR ALL USING (
-    center_id = public.eduflow_current_center_id() AND public.eduflow_is_center_admin()
+    public.eduflow_is_super_admin()
+    OR (center_id = public.eduflow_current_center_id() AND public.eduflow_is_center_admin())
   )
   WITH CHECK (
-    center_id = public.eduflow_current_center_id() AND public.eduflow_is_center_admin()
+    public.eduflow_is_super_admin()
+    OR (center_id = public.eduflow_current_center_id() AND public.eduflow_is_center_admin())
   );
 
 -- SAAS PLANS, SUBSCRIPTIONS, PAYMENTS & PLATFORM SETTINGS
@@ -936,7 +1059,7 @@ CREATE POLICY saas_payments_super_admin ON public.saas_payments
   FOR ALL USING (public.eduflow_is_super_admin())
   WITH CHECK (public.eduflow_is_super_admin());
 
--- USERS
+-- USERS (strict center boundary + no non-super-admin escalation to مدير المنصة)
 DROP POLICY IF EXISTS users_select ON public.users;
 CREATE POLICY users_select ON public.users
   FOR SELECT USING (
@@ -951,6 +1074,7 @@ CREATE POLICY users_manage ON public.users
     public.eduflow_is_super_admin()
     OR (
       center_id = public.eduflow_current_center_id()
+      AND role <> 'مدير المنصة'
       AND (
         public.eduflow_current_role() = 'مالك'
         OR (public.eduflow_current_role() = 'مدير' AND role <> 'مالك')
@@ -961,6 +1085,7 @@ CREATE POLICY users_manage ON public.users
     public.eduflow_is_super_admin()
     OR (
       center_id = public.eduflow_current_center_id()
+      AND role <> 'مدير المنصة'
       AND (
         public.eduflow_current_role() = 'مالك'
         OR (public.eduflow_current_role() = 'مدير' AND role <> 'مالك')
@@ -968,7 +1093,7 @@ CREATE POLICY users_manage ON public.users
     )
   );
 
--- STUDENTS
+-- STUDENTS (Receptionist can INSERT/UPDATE, only Owner/Admin can DELETE)
 DROP POLICY IF EXISTS students_select ON public.students;
 CREATE POLICY students_select ON public.students
   FOR SELECT USING (
@@ -990,8 +1115,16 @@ CREATE POLICY students_select ON public.students
   );
 
 DROP POLICY IF EXISTS students_write ON public.students;
-CREATE POLICY students_write ON public.students
-  FOR ALL USING (
+DROP POLICY IF EXISTS students_insert ON public.students;
+CREATE POLICY students_insert ON public.students
+  FOR INSERT WITH CHECK (
+    center_id = public.eduflow_current_center_id()
+    AND public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
+  );
+
+DROP POLICY IF EXISTS students_update ON public.students;
+CREATE POLICY students_update ON public.students
+  FOR UPDATE USING (
     center_id = public.eduflow_current_center_id()
     AND public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
   )
@@ -1000,7 +1133,14 @@ CREATE POLICY students_write ON public.students
     AND public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
   );
 
--- GUARDIANS & STUDENT_GUARDIANS
+DROP POLICY IF EXISTS students_delete ON public.students;
+CREATE POLICY students_delete ON public.students
+  FOR DELETE USING (
+    center_id = public.eduflow_current_center_id()
+    AND public.eduflow_is_center_admin()
+  );
+
+-- GUARDIANS & STUDENT_GUARDIANS (Receptionist INSERT/UPDATE only; Admin/Owner DELETE)
 DROP POLICY IF EXISTS guardians_select ON public.guardians;
 CREATE POLICY guardians_select ON public.guardians
   FOR SELECT USING (
@@ -1012,14 +1152,29 @@ CREATE POLICY guardians_select ON public.guardians
   );
 
 DROP POLICY IF EXISTS guardians_write ON public.guardians;
-CREATE POLICY guardians_write ON public.guardians
-  FOR ALL USING (
+DROP POLICY IF EXISTS guardians_insert ON public.guardians;
+CREATE POLICY guardians_insert ON public.guardians
+  FOR INSERT WITH CHECK (
+    center_id = public.eduflow_current_center_id()
+    AND public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
+  );
+
+DROP POLICY IF EXISTS guardians_update ON public.guardians;
+CREATE POLICY guardians_update ON public.guardians
+  FOR UPDATE USING (
     center_id = public.eduflow_current_center_id()
     AND public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
   )
   WITH CHECK (
     center_id = public.eduflow_current_center_id()
     AND public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
+  );
+
+DROP POLICY IF EXISTS guardians_delete ON public.guardians;
+CREATE POLICY guardians_delete ON public.guardians
+  FOR DELETE USING (
+    center_id = public.eduflow_current_center_id()
+    AND public.eduflow_is_center_admin()
   );
 
 DROP POLICY IF EXISTS student_guardians_select ON public.student_guardians;
@@ -1033,14 +1188,18 @@ CREATE POLICY student_guardians_select ON public.student_guardians
   );
 
 DROP POLICY IF EXISTS student_guardians_write ON public.student_guardians;
-CREATE POLICY student_guardians_write ON public.student_guardians
-  FOR ALL USING (
+DROP POLICY IF EXISTS student_guardians_insert ON public.student_guardians;
+CREATE POLICY student_guardians_insert ON public.student_guardians
+  FOR INSERT WITH CHECK (
     center_id = public.eduflow_current_center_id()
     AND public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
-  )
-  WITH CHECK (
+  );
+
+DROP POLICY IF EXISTS student_guardians_delete ON public.student_guardians;
+CREATE POLICY student_guardians_delete ON public.student_guardians
+  FOR DELETE USING (
     center_id = public.eduflow_current_center_id()
-    AND public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
+    AND public.eduflow_is_center_admin()
   );
 
 -- ROOMS & TEACHERS
@@ -1161,8 +1320,19 @@ CREATE POLICY sessions_select ON public.sessions
   );
 
 DROP POLICY IF EXISTS sessions_write ON public.sessions;
-CREATE POLICY sessions_write ON public.sessions
-  FOR ALL USING (
+DROP POLICY IF EXISTS sessions_insert_update ON public.sessions;
+CREATE POLICY sessions_insert_update ON public.sessions
+  FOR INSERT WITH CHECK (
+    center_id = public.eduflow_current_center_id()
+    AND (
+      public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
+      OR (public.eduflow_current_role() = 'مدرس' AND public.eduflow_teacher_owns_group(group_id))
+    )
+  );
+
+DROP POLICY IF EXISTS sessions_update ON public.sessions;
+CREATE POLICY sessions_update ON public.sessions
+  FOR UPDATE USING (
     center_id = public.eduflow_current_center_id()
     AND (
       public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
@@ -1175,6 +1345,13 @@ CREATE POLICY sessions_write ON public.sessions
       public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
       OR (public.eduflow_current_role() = 'مدرس' AND public.eduflow_teacher_owns_group(group_id))
     )
+  );
+
+DROP POLICY IF EXISTS sessions_delete ON public.sessions;
+CREATE POLICY sessions_delete ON public.sessions
+  FOR DELETE USING (
+    center_id = public.eduflow_current_center_id()
+    AND public.eduflow_is_center_admin()
   );
 
 DROP POLICY IF EXISTS attendance_select ON public.attendance_records;
@@ -1197,8 +1374,26 @@ CREATE POLICY attendance_select ON public.attendance_records
   );
 
 DROP POLICY IF EXISTS attendance_write ON public.attendance_records;
-CREATE POLICY attendance_write ON public.attendance_records
-  FOR ALL USING (
+DROP POLICY IF EXISTS attendance_insert ON public.attendance_records;
+CREATE POLICY attendance_insert ON public.attendance_records
+  FOR INSERT WITH CHECK (
+    center_id = public.eduflow_current_center_id()
+    AND (
+      public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
+      OR (
+        public.eduflow_current_role() = 'مدرس'
+        AND EXISTS (
+          SELECT 1 FROM public.sessions s
+          WHERE s.id = attendance_records.session_id
+            AND public.eduflow_teacher_owns_group(s.group_id)
+        )
+      )
+    )
+  );
+
+DROP POLICY IF EXISTS attendance_update ON public.attendance_records;
+CREATE POLICY attendance_update ON public.attendance_records
+  FOR UPDATE USING (
     center_id = public.eduflow_current_center_id()
     AND (
       public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
@@ -1227,7 +1422,14 @@ CREATE POLICY attendance_write ON public.attendance_records
     )
   );
 
--- INVOICES (Admin, Accountant, Receptionist view; Parent/Student read own)
+DROP POLICY IF EXISTS attendance_delete ON public.attendance_records;
+CREATE POLICY attendance_delete ON public.attendance_records
+  FOR DELETE USING (
+    center_id = public.eduflow_current_center_id()
+    AND public.eduflow_is_center_admin()
+  );
+
+-- INVOICES (Admin, Accountant write; Receptionist SELECT only; Parent/Student read own)
 DROP POLICY IF EXISTS invoices_select ON public.invoices;
 CREATE POLICY invoices_select ON public.invoices
   FOR SELECT USING (
@@ -1250,7 +1452,7 @@ CREATE POLICY invoices_write ON public.invoices
     AND public.eduflow_current_role() IN ('مالك', 'مدير', 'محاسب')
   );
 
--- PAYMENTS (Receptionist can INSERT only, CANNOT UPDATE or DELETE!)
+-- PAYMENTS (Receptionist can INSERT only, CANNOT UPDATE or DELETE)
 DROP POLICY IF EXISTS payments_select ON public.payments;
 CREATE POLICY payments_select ON public.payments
   FOR SELECT USING (
@@ -1341,7 +1543,7 @@ CREATE POLICY installments_write ON public.installment_plans
     AND public.eduflow_current_role() IN ('مالك', 'مدير', 'محاسب')
   );
 
--- SETTLEMENTS (Teachers can view ONLY their own settlements)
+-- SETTLEMENTS (Teachers view ONLY their own settlements)
 DROP POLICY IF EXISTS settlements_select ON public.settlements;
 CREATE POLICY settlements_select ON public.settlements
   FOR SELECT USING (
@@ -1415,8 +1617,26 @@ CREATE POLICY messages_policy ON public.messages
   );
 
 DROP POLICY IF EXISTS consents_policy ON public.consents;
-CREATE POLICY consents_policy ON public.consents
-  FOR ALL USING (
+DROP POLICY IF EXISTS consents_select ON public.consents;
+CREATE POLICY consents_select ON public.consents
+  FOR SELECT USING (
+    center_id = public.eduflow_current_center_id()
+    AND (
+      public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
+      OR (public.eduflow_current_role() = 'ولي أمر' AND public.eduflow_guardian_owns_student(student_id))
+    )
+  );
+
+DROP POLICY IF EXISTS consents_insert_update ON public.consents;
+CREATE POLICY consents_insert_update ON public.consents
+  FOR INSERT WITH CHECK (
+    center_id = public.eduflow_current_center_id()
+    AND public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
+  );
+
+DROP POLICY IF EXISTS consents_update ON public.consents;
+CREATE POLICY consents_update ON public.consents
+  FOR UPDATE USING (
     center_id = public.eduflow_current_center_id()
     AND public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن')
   )
@@ -1546,7 +1766,14 @@ CREATE POLICY exam_attempts_select ON public.exam_attempts
     center_id = public.eduflow_current_center_id()
     AND (
       public.eduflow_is_center_admin()
-      OR public.eduflow_current_role() = 'مدرس'
+      OR (
+        public.eduflow_current_role() = 'مدرس'
+        AND EXISTS (
+          SELECT 1 FROM public.online_exams oe
+          WHERE oe.id = exam_attempts.exam_id
+            AND public.eduflow_teacher_owns_group(oe.group_id)
+        )
+      )
       OR (public.eduflow_current_role() = 'طالب' AND student_id = (SELECT student_id FROM public.eduflow_current_user()))
       OR (public.eduflow_current_role() = 'ولي أمر' AND public.eduflow_guardian_owns_student(student_id))
     )
@@ -1599,16 +1826,28 @@ CREATE POLICY assignments_student_select ON public.assignments
   );
 
 DROP POLICY IF EXISTS assignment_submissions_policy ON public.assignment_submissions;
-CREATE POLICY assignment_submissions_policy ON public.assignment_submissions
-  FOR ALL USING (
+DROP POLICY IF EXISTS assignment_submissions_select ON public.assignment_submissions;
+CREATE POLICY assignment_submissions_select ON public.assignment_submissions
+  FOR SELECT USING (
     center_id = public.eduflow_current_center_id()
     AND (
       public.eduflow_is_center_admin()
-      OR public.eduflow_current_role() = 'مدرس'
+      OR (
+        public.eduflow_current_role() = 'مدرس'
+        AND EXISTS (
+          SELECT 1 FROM public.assignments a
+          WHERE a.id = assignment_submissions.assignment_id
+            AND public.eduflow_teacher_owns_group(a.group_id)
+        )
+      )
       OR (public.eduflow_current_role() = 'طالب' AND student_id = (SELECT student_id FROM public.eduflow_current_user()))
     )
-  )
-  WITH CHECK (
+  );
+
+DROP POLICY IF EXISTS assignment_submissions_write ON public.assignment_submissions;
+DROP POLICY IF EXISTS assignment_submissions_insert ON public.assignment_submissions;
+CREATE POLICY assignment_submissions_insert ON public.assignment_submissions
+  FOR INSERT WITH CHECK (
     center_id = public.eduflow_current_center_id()
     AND (
       public.eduflow_is_center_admin()
@@ -1616,11 +1855,59 @@ CREATE POLICY assignment_submissions_policy ON public.assignment_submissions
     )
   );
 
+DROP POLICY IF EXISTS assignment_submissions_update ON public.assignment_submissions;
+CREATE POLICY assignment_submissions_update ON public.assignment_submissions
+  FOR UPDATE USING (
+    center_id = public.eduflow_current_center_id()
+    AND (
+      public.eduflow_is_center_admin()
+      OR (
+        public.eduflow_current_role() = 'مدرس'
+        AND EXISTS (
+          SELECT 1 FROM public.assignments a
+          WHERE a.id = assignment_submissions.assignment_id
+            AND public.eduflow_teacher_owns_group(a.group_id)
+        )
+      )
+      OR (public.eduflow_current_role() = 'طالب' AND student_id = (SELECT student_id FROM public.eduflow_current_user()))
+    )
+  )
+  WITH CHECK (
+    center_id = public.eduflow_current_center_id()
+    AND (
+      public.eduflow_is_center_admin()
+      OR (
+        public.eduflow_current_role() = 'مدرس'
+        AND EXISTS (
+          SELECT 1 FROM public.assignments a
+          WHERE a.id = assignment_submissions.assignment_id
+            AND public.eduflow_teacher_owns_group(a.group_id)
+        )
+      )
+      OR (public.eduflow_current_role() = 'طالب' AND student_id = (SELECT student_id FROM public.eduflow_current_user()))
+    )
+  );
+
+DROP POLICY IF EXISTS assignment_submissions_delete ON public.assignment_submissions;
+CREATE POLICY assignment_submissions_delete ON public.assignment_submissions
+  FOR DELETE USING (
+    center_id = public.eduflow_current_center_id()
+    AND public.eduflow_is_center_admin()
+  );
+
 DROP POLICY IF EXISTS inventory_items_policy ON public.inventory_items;
-CREATE POLICY inventory_items_policy ON public.inventory_items
-  FOR ALL USING (
+DROP POLICY IF EXISTS inventory_items_select ON public.inventory_items;
+CREATE POLICY inventory_items_select ON public.inventory_items
+  FOR SELECT USING (
     center_id = public.eduflow_current_center_id()
     AND public.eduflow_current_role() IN ('مالك', 'مدير', 'محاسب', 'ريسبشن')
+  );
+
+DROP POLICY IF EXISTS inventory_items_write ON public.inventory_items;
+CREATE POLICY inventory_items_write ON public.inventory_items
+  FOR ALL USING (
+    center_id = public.eduflow_current_center_id()
+    AND public.eduflow_current_role() IN ('مالك', 'مدير', 'محاسب')
   )
   WITH CHECK (
     center_id = public.eduflow_current_center_id()
@@ -1705,14 +1992,18 @@ CREATE POLICY file_assets_select ON public.file_assets
   );
 
 DROP POLICY IF EXISTS file_assets_write ON public.file_assets;
-CREATE POLICY file_assets_write ON public.file_assets
-  FOR ALL USING (
+DROP POLICY IF EXISTS file_assets_insert ON public.file_assets;
+CREATE POLICY file_assets_insert ON public.file_assets
+  FOR INSERT WITH CHECK (
     center_id = public.eduflow_current_center_id()
     AND public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن', 'مدرس')
-  )
-  WITH CHECK (
+  );
+
+DROP POLICY IF EXISTS file_assets_delete ON public.file_assets;
+CREATE POLICY file_assets_delete ON public.file_assets
+  FOR DELETE USING (
     center_id = public.eduflow_current_center_id()
-    AND public.eduflow_current_role() IN ('مالك', 'مدير', 'ريسبشن', 'مدرس')
+    AND public.eduflow_is_center_admin()
   );
 
 -- ACTIVITY LOG (APPEND-ONLY: SELECT for Owner/Admin/SuperAdmin, INSERT within center, NO UPDATE/DELETE)
@@ -1730,7 +2021,7 @@ CREATE POLICY activity_log_insert ON public.activity_log
   );
 
 -- ============================================================================
--- 11. REALTIME PUBLICATION & PRIVATE STORAGE BUCKET FOUNDATION
+-- 11. REALTIME PUBLICATION FOUNDATION
 -- ============================================================================
 
 DO $$

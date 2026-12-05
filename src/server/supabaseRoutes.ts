@@ -8,9 +8,9 @@ import type { EduflowBackupPayload } from '../data/storageAdapter.ts';
 import {
   createUserScopedSupabaseClient,
   extractBearerToken,
-  getServerJwksUrl,
   isServerSupabaseConfigured,
 } from './supabaseClient.ts';
+import { checkSupabaseConnectionHealth } from './supabaseHealth.ts';
 
 export interface SupabaseAuthenticatedRequest extends Request {
   supabaseToken?: string;
@@ -37,7 +37,7 @@ export async function requireSupabaseJwt(
     return res.status(503).json({
       ok: false,
       error:
-        'ربط Supabase غير مُفعّل بعد في متغيرات بيئة الخادم (SUPABASE_URL / SUPABASE_PUBLISHABLE_KEY).',
+        'ربط Supabase غير مُفعّل بعد في متغيرات بيئة الخادم (SUPABASE_URL / SUPABASE_ANON_KEY).',
     });
   }
 
@@ -87,27 +87,25 @@ export async function requireSupabaseJwt(
 export function createCloudRouter() {
   const router = express.Router();
 
+  router.get('/health', async (_req, res) => {
+    const health = await checkSupabaseConnectionHealth();
+    return res.status(health.ok ? 200 : 503).json({
+      ...health,
+      architecture: 'vite-express-supabase',
+      branchModel: 'single_default_branch',
+    });
+  });
+
   router.get('/status', async (_req, res) => {
-    const configured = isServerSupabaseConfigured();
-    const jwksConfigured = Boolean(getServerJwksUrl());
-    let schemaReady = false;
-
-    if (configured) {
-      try {
-        const publicClient = createUserScopedSupabaseClient();
-        const { error } = await publicClient.from('centers').select('id').limit(1);
-        schemaReady = !error;
-      } catch {
-        schemaReady = false;
-      }
-    }
-
+    const health = await checkSupabaseConnectionHealth();
     res.json({
       ok: true,
-      configured,
-      jwksConfigured,
-      schemaReady,
-      mode: configured && schemaReady ? 'supabase_rls' : 'local_storage_fallback',
+      configured: health.configured,
+      jwksConfigured: health.jwksConfigured,
+      authReachable: health.authReachable,
+      dbReachable: health.dbReachable,
+      schemaReady: health.schemaReady,
+      mode: health.mode,
       architecture: 'vite-express-supabase',
       branchModel: 'single_default_branch',
     });

@@ -629,3 +629,18 @@ export function buildRelationalMigrationRows(
     messages,
   };
 }
+
+/**
+ * Small testable Foundation pilot slice (centers -> default branch -> students)
+ * used to verify relational mapping & tenant isolation before any full LocalStorage cutover.
+ */
+export function buildPilotMigrationSlice(collections: EntityCollectionsMap, centerId: string) {
+  const full = buildRelationalMigrationRows(collections, centerId);
+  return {
+    centerId,
+    center: full.center,
+    branches: full.branches,
+    students: full.students,
+  };
+}
+

@@ -1,0 +1,7 @@
+project_id = "injopjovkpxjevsluduo"
+
+[db.seed]
+# Demo seed (supabase/seeds/hamed_elbailey_demo_seed.sql) is intentionally disabled by default
+# so it is never pushed to the remote database without explicit confirmation.
+enabled = false
+sql_paths = ["./seeds/hamed_elbailey_demo_seed.sql"]

@@ -1,5 +1,6 @@
--- EDUFLOW Foundation Seed Migration: سنتر حامد البيلي + Default Branch
--- Idempotent, relies on auto_create_default_branch() trigger on public.centers, zero plaintext passwords.
+-- EDUFLOW Demo Seed (Separated from schema migrations!)
+-- Run ONLY explicitly after user confirmation; NOT part of automatic `supabase db push`.
+-- Relies on `trg_centers_auto_default_branch` to create 'center-hamed-elbailey:default' ('الفرع الرئيسي').
 
 BEGIN;
 
@@ -18,7 +19,6 @@ INSERT INTO public.platform_settings (id, product_name, default_trial_days, defa
 VALUES ('global', 'EDUFLOW', 14, 'ar', ARRAY['ar', 'en'], true)
 ON CONFLICT (id) DO NOTHING;
 
--- Center insert automatically triggers creation of 'center-hamed-elbailey:default' ('الفرع الرئيسي')
 INSERT INTO public.centers (id, name, governorate, city, address, phone, stages, current_plan_id, status, owner_user_id, owner_name, owner_email)
 VALUES (
   'center-hamed-elbailey',

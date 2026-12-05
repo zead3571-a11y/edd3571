@@ -14,6 +14,7 @@ import {
 } from '../data/storageAdapter';
 import {
   backfillBranchIds,
+  buildPilotMigrationSlice,
   buildRelationalMigrationRows,
   defaultBranchIdForCenter,
   ensureDefaultBranchForCenter,
@@ -222,12 +223,29 @@ test('Phase 1 Foundation: buildRelationalMigrationRows maps snake_case columns w
   assert.ok(rows.students.every((s) => s.center_id === DEFAULT_CENTER_ID && s.branch_id === rows.branches[0].id));
   assert.ok(rows.teachers.every((t) => t.center_id === DEFAULT_CENTER_ID && t.branch_id === rows.branches[0].id));
   assert.ok(rows.invoices.every((i) => i.center_id === DEFAULT_CENTER_ID && i.branch_id === rows.branches[0].id));
+
+  // Small testable pilot migration slice (centers + default branch + students only)
+  const pilot = buildPilotMigrationSlice(cols, DEFAULT_CENTER_ID);
+  assert.equal(pilot.centerId, DEFAULT_CENTER_ID);
+  assert.equal(pilot.branches.length, 1);
+  assert.equal(pilot.students.length, 2);
 });
 
-test('Security Audit: SQL migrations enforce RLS, center_id isolation, default branch triggers, and no secrets', () => {
+test('Security Audit: SQL migrations enforce CLI timestamps, separated seed, hardened RLS, and no secrets', () => {
   const root = process.cwd();
-  const ddlPath = path.join(root, 'supabase', 'migrations', '0001_eduflow_foundation_branches_rls.sql');
-  const seedPath = path.join(root, 'supabase', 'migrations', '0002_seed_hamed_elbailey_default_branch.sql');
+  const migrationsDir = path.join(root, 'supabase', 'migrations');
+  const migrationFiles = fs.readdirSync(migrationsDir).sort();
+  assert.deepEqual(migrationFiles, ['20261205090000_eduflow_foundation_branches_rls.sql']);
+  for (const file of migrationFiles) {
+    assert.match(file, /^\d{14}_[a-z0-9_]+\.sql$/);
+    assert.equal(file.includes('seed'), false);
+  }
+
+  const configToml = fs.readFileSync(path.join(root, 'supabase', 'config.toml'), 'utf8');
+  assert.match(configToml, /\[db\.seed\][\s\S]*enabled\s*=\s*false/);
+
+  const ddlPath = path.join(migrationsDir, '20261205090000_eduflow_foundation_branches_rls.sql');
+  const seedPath = path.join(root, 'supabase', 'seeds', 'hamed_elbailey_demo_seed.sql');
   const envExamplePath = path.join(root, '.env.example');
   const browserClientPath = path.join(root, 'src', 'lib', 'supabaseClient.ts');
   const serverClientPath = path.join(root, 'src', 'server', 'supabaseClient.ts');
@@ -240,20 +258,35 @@ test('Security Audit: SQL migrations enforce RLS, center_id isolation, default b
   const serverClient = fs.readFileSync(serverClientPath, 'utf8');
   const serverRoutes = fs.readFileSync(serverRoutesPath, 'utf8');
 
-  // 1. RLS enabled & forced across all tables
+  // 1. RLS enabled & forced across all tables, no demo seed data inside schema migration
   assert.match(ddl, /ENABLE ROW LEVEL SECURITY;/);
   assert.match(ddl, /FORCE ROW LEVEL SECURITY;/);
+  assert.equal(ddl.includes('center-hamed-elbailey'), false);
 
-  // 2. Default branch triggers enforce center_id match
+  // 2. Default branch triggers enforce center_id match and protect default branch integrity
   assert.match(ddl, /CREATE TRIGGER trg_centers_auto_default_branch/);
+  assert.match(ddl, /CREATE TRIGGER trg_branches_default_guard/);
+  assert.match(ddl, /CREATE TRIGGER trg_center_settings_branch_guard/);
   assert.match(ddl, /WHERE b\.id = NEW\.branch_id AND b\.center_id = NEW\.center_id/);
 
-  // 3. Activity log strictly append-only (no UPDATE or DELETE policy)
+  // 3. Membership transfer guard + no non-super-admin escalation to مدير المنصة
+  assert.match(ddl, /CREATE FUNCTION public\.prevent_unauthorized_membership_transfer|CREATE OR REPLACE FUNCTION public\.prevent_unauthorized_membership_transfer/);
+  assert.match(ddl, /CREATE TRIGGER trg_users_membership_guard/);
+  assert.match(ddl, /CREATE POLICY users_manage ON public\.users[\s\S]*role <> 'مدير المنصة'/);
+
+  // 4. SECURITY DEFINER functions pin search_path = pg_catalog, public
+  const definerCount = (ddl.match(/SECURITY DEFINER/g) || []).length;
+  const searchPathCount = (ddl.match(/SET search_path = pg_catalog, public/g) || []).length;
+  assert.ok(definerCount >= 12);
+  assert.equal(searchPathCount, definerCount);
+  assert.match(ddl, /GRANT EXECUTE ON FUNCTION[\s\S]*TO authenticated, anon;/);
+
+  // 5. Activity log strictly append-only (no UPDATE or DELETE policy)
   assert.match(ddl, /CREATE POLICY activity_log_select ON public\.activity_log\s+FOR SELECT/);
   assert.match(ddl, /CREATE POLICY activity_log_insert ON public\.activity_log\s+FOR INSERT/);
   assert.equal(/ON public\.activity_log[\s\S]*FOR (UPDATE|DELETE|ALL)/i.test(ddl), false);
 
-  // 4. Receptionist ('ريسبشن') can INSERT payments but NOT UPDATE or DELETE payments
+  // 6. Receptionist ('ريسبشن') can INSERT payments only and CANNOT delete students or inventory items
   assert.match(
     ddl,
     /CREATE POLICY payments_insert ON public\.payments\s+FOR INSERT WITH CHECK[\s\S]*'ريسبشن'/
@@ -263,16 +296,24 @@ test('Security Audit: SQL migrations enforce RLS, center_id isolation, default b
     ddl.indexOf('CREATE POLICY payments_delete') + 250
   );
   assert.equal(paymentsUpdateSection.includes('ريسبشن'), false);
+  assert.match(
+    ddl,
+    /CREATE POLICY students_delete ON public\.students\s+FOR DELETE USING \(\s*center_id = public\.eduflow_current_center_id\(\)\s+AND public\.eduflow_is_center_admin\(\)\s*\);/
+  );
+  assert.match(
+    ddl,
+    /CREATE POLICY inventory_items_write ON public\.inventory_items\s+FOR ALL USING \(\s*center_id = public\.eduflow_current_center_id\(\)\s+AND public\.eduflow_current_role\(\) IN \('مالك', 'مدير', 'محاسب'\)/
+  );
 
-  // 5. Center_id primary isolation helper used in tenant policies
+  // 7. Center_id primary isolation helper used in tenant policies
   assert.match(ddl, /center_id = public\.eduflow_current_center_id\(\)/);
 
-  // 6. Seed relies on center-hamed-elbailey:default and contains no plaintext passwords
+  // 8. Separated demo seed relies on center-hamed-elbailey:default and contains no plaintext passwords
   assert.match(seedSql, /center-hamed-elbailey/);
   assert.match(seedSql, /سنتر حامد البيلي/);
   assert.equal(seedSql.includes('123456'), false);
 
-  // 7. Zero service_role/secret keys in browser, server user-scoped routes, or hardcoded in .env.example
+  // 9. Zero service_role/secret keys in browser, server user-scoped routes, or hardcoded in .env.example
   for (const fileContent of [browserClient, serverClient, serverRoutes]) {
     assert.equal(/SUPABASE_SERVICE_ROLE/i.test(fileContent), false);
     assert.equal(/VITE_SUPABASE_SERVICE/i.test(fileContent), false);
@@ -282,6 +323,20 @@ test('Security Audit: SQL migrations enforce RLS, center_id isolation, default b
   assert.equal(/(SUPABASE|VITE_SUPABASE)_SERVICE_ROLE\s*=/i.test(envExample), false);
   assert.equal(/VITE_SUPABASE_SECRET/i.test(envExample), false);
   assert.equal(/sb_secret_/i.test(envExample), false);
+
+  // 10. Reversible rollback scripts exist and cleanly drop seed and schema objects
+  const downDdl = fs.readFileSync(
+    path.join(root, 'supabase', 'rollbacks', '20261205090000_eduflow_foundation_branches_rls.down.sql'),
+    'utf8'
+  );
+  const downSeed = fs.readFileSync(
+    path.join(root, 'supabase', 'rollbacks', 'hamed_elbailey_demo_seed.down.sql'),
+    'utf8'
+  );
+  assert.match(downDdl, /DROP TABLE IF EXISTS public\.%I CASCADE;/);
+  assert.match(downDdl, /DROP FUNCTION IF EXISTS public\.auto_create_default_branch\(\)/);
+  assert.match(downDdl, /DROP FUNCTION IF EXISTS public\.prevent_unauthorized_membership_transfer\(\)/);
+  assert.match(downSeed, /DELETE FROM public\.centers WHERE id = 'center-hamed-elbailey';/);
 });
 
 test('Security Audit: Express /api/cloud routes fail closed (503/401) and never expose secrets or bypass RLS', async () => {
@@ -313,7 +368,7 @@ test('Security Audit: Express /api/cloud routes fail closed (503/401) and never 
     assert.ok(addr && typeof addr === 'object');
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
-    // 1. /api/cloud/status when unconfigured
+    // 1. /api/cloud/status, /api/cloud/health, and /api/health when unconfigured
     const statusRes = await fetch(`${baseUrl}/api/cloud/status`);
     assert.equal(statusRes.status, 200);
     const statusJson = (await statusRes.json()) as Record<string, unknown>;
@@ -325,6 +380,22 @@ test('Security Audit: Express /api/cloud routes fail closed (503/401) and never 
     assert.equal('serviceRole' in statusJson, false);
     assert.equal('secretKey' in statusJson, false);
     assert.equal('anonKey' in statusJson, false);
+
+    const cloudHealthUnconf = await fetch(`${baseUrl}/api/cloud/health`);
+    assert.equal(cloudHealthUnconf.status, 503);
+    const cloudHealthJson = (await cloudHealthUnconf.json()) as Record<string, unknown>;
+    assert.equal(cloudHealthJson.ok, false);
+    assert.equal(cloudHealthJson.configured, false);
+
+    const appHealthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(appHealthRes.status, 200);
+    const appHealthJson = (await appHealthRes.json()) as {
+      ok: boolean;
+      supabase: { configured: boolean; schemaReady: boolean };
+    };
+    assert.equal(appHealthJson.ok, true);
+    assert.equal(appHealthJson.supabase.configured, false);
+    assert.equal(appHealthJson.supabase.schemaReady, false);
 
     // 2. Protected cloud routes must fail closed with 503 when Supabase is not configured
     for (const [method, endpoint] of [
@@ -342,7 +413,7 @@ test('Security Audit: Express /api/cloud routes fail closed (503/401) and never 
     }
 
     // 3. When Supabase URL + Publishable Key are set, missing Bearer JWT must return 401
-    process.env.SUPABASE_URL = 'https://example-project.supabase.co';
+    process.env.SUPABASE_URL = 'http://127.0.0.1:9';
     process.env.SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_example_placeholder';
 
     const statusConfigured = await fetch(`${baseUrl}/api/cloud/status`);
@@ -350,6 +421,7 @@ test('Security Audit: Express /api/cloud routes fail closed (503/401) and never 
     assert.equal(statusConfiguredJson.configured, true);
     assert.equal(statusConfiguredJson.jwksConfigured, true);
     assert.equal(statusConfiguredJson.schemaReady, false);
+    assert.equal(JSON.stringify(statusConfiguredJson).includes('sb_publishable_example_placeholder'), false);
 
     for (const [method, endpoint] of [
       ['GET', '/api/cloud/me'],

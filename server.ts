@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createCloudRouter } from './src/server/supabaseRoutes.ts';
+import { checkSupabaseConnectionHealth } from './src/server/supabaseHealth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -54,11 +55,20 @@ export function createEduflowApp() {
 
   app.use('/api/cloud', createCloudRouter());
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
+    const supabase = await checkSupabaseConnectionHealth();
     res.json({
       ok: true,
       service: 'eduflow-api',
       aiConfigured: Boolean(getConfiguredGeminiKey()),
+      supabase: {
+        configured: supabase.configured,
+        authReachable: supabase.authReachable,
+        dbReachable: supabase.dbReachable,
+        schemaReady: supabase.schemaReady,
+        mode: supabase.mode,
+        latencyMs: supabase.latencyMs,
+      },
     });
   });
 
